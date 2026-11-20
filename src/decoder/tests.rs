@@ -92,6 +92,17 @@ fn decode_all_samples(decoder: &mut StreamingDecoder) -> Vec<f64> {
     decoder.decode_all().expect("decode_all")
 }
 
+fn decode_frame_range(path: &str, start_frame: u64, end_frame: u64) -> Vec<f64> {
+    let source = OpenedMediaSource::open_local(path, None).expect("open source");
+    let builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    let mut decoder = builder
+        .with_frame_range(start_frame, end_frame)
+        .expect("set frame range")
+        .build()
+        .expect("build ranged decoder");
+    decode_all_samples(&mut decoder)
+}
+
 fn local(path: impl Into<PathBuf>) -> MediaLocation {
     MediaLocation::local(path)
 }
@@ -214,6 +225,154 @@ fn decoder_can_be_built_from_an_already_opened_local_source() {
     assert_eq!(decoder.info().sample_rate, 48_000);
     assert_eq!(decoder.info().channels, 2);
     assert_eq!(decode_all_samples(&mut decoder).len(), 64);
+}
+
+#[test]
+fn adjacent_frame_ranges_reconstruct_the_original_pcm_without_drift() {
+    let frames = 4096;
+    let wav = synth_wav(48_000, 2, frames, |frame, channel| {
+        (frame as f64 * 2.0 + channel as f64) / (frames * 2) as f64
+    });
+    let fixture = TempAudio::new("wav", &wav);
+    let mut whole = StreamingDecoder::open(local(fixture.path_str())).expect("open decoder");
+    let expected = decode_all_samples(&mut whole);
+    let start = 1400;
+    let first_end = 2377;
+    let last_end = 3293;
+    let first = decode_frame_range(fixture.path_str(), start, first_end);
+    let second = decode_frame_range(fixture.path_str(), first_end, last_end);
+    let mut joined = first;
+    joined.extend(second);
+
+    assert_eq!(joined, expected[start as usize * 2..last_end as usize * 2]);
+}
+
+#[test]
+fn frame_range_rejects_empty_and_out_of_source_bounds() {
+    let wav = synth_wav(48_000, 1, 32, |frame, _| frame as f64 / 32.0);
+    let fixture = TempAudio::new("wav", &wav);
+    let probe = || {
+        let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+        StreamingDecoder::probe_opened_source(source, None).expect("probe source")
+    };
+
+    assert!(probe().with_frame_range(12, 12).is_err());
+    assert!(probe().with_frame_range(13, 12).is_err());
+    assert!(probe().with_frame_range(12, 33).is_err());
+}
+
+#[test]
+fn frame_range_requires_a_known_source_frame_count() {
+    let wav = synth_wav(48_000, 1, 32, |frame, _| frame as f64 / 32.0);
+    let fixture = TempAudio::new("wav", &wav);
+    let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+    let mut builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    builder.clear_total_frames_for_test();
+
+    assert!(builder.with_frame_range(0, 16).is_err());
+}
+
+#[test]
+fn replacing_frame_range_uses_the_original_source_bounds() {
+    let frames = 128;
+    let wav = synth_wav(48_000, 1, frames, |frame, _| frame as f64 / frames as f64);
+    let fixture = TempAudio::new("wav", &wav);
+    let mut whole = StreamingDecoder::open(local(fixture.path_str())).expect("open decoder");
+    let expected = decode_all_samples(&mut whole);
+    let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+    let builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    let builder = builder
+        .with_frame_range(16, 32)
+        .expect("set initial range")
+        .with_frame_range(64, 96)
+        .expect("replace range against source bounds");
+    let mut decoder = builder.build().expect("build ranged decoder");
+
+    assert_eq!(decoder.info().total_frames, Some(32));
+    assert_eq!(decode_all_samples(&mut decoder), expected[64..96]);
+}
+
+#[test]
+fn frame_range_counts_after_gapless_delay_and_padding_trim() {
+    let frames = 128;
+    let wav = synth_wav(48_000, 1, frames, |frame, _| frame as f64 / frames as f64);
+    let fixture = TempAudio::new("wav", &wav);
+    let mut whole = StreamingDecoder::open(local(fixture.path_str())).expect("open decoder");
+    whole.set_gapless_counters_for_test(8, 4);
+    let expected = decode_all_samples(&mut whole);
+    assert_eq!(expected.len(), 116);
+
+    let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+    let builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    let mut ranged = builder
+        .with_frame_range(0, 116)
+        .expect("set presentation-frame range")
+        .build()
+        .expect("build ranged decoder");
+    ranged.set_gapless_counters_for_test(8, 4);
+
+    assert_eq!(decode_all_samples(&mut ranged), expected);
+    assert_eq!(ranged.current_frame(), 116);
+}
+
+#[test]
+fn frame_range_reports_segment_duration_and_decodes_only_selected_frames() {
+    let frames = 256;
+    let wav = synth_wav(48_000, 1, frames, |frame, _| frame as f64 / frames as f64);
+    let fixture = TempAudio::new("wav", &wav);
+    let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+    let builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    let mut decoder = builder
+        .with_frame_range(48, 192)
+        .expect("set frame range")
+        .build()
+        .expect("build range");
+
+    assert_eq!(decoder.info().total_frames, Some(144));
+    assert!((decoder.info().duration_secs.unwrap() - 0.003).abs() < 1e-12);
+    let samples = decode_all_samples(&mut decoder);
+    assert_eq!(samples.len(), 144);
+    assert_eq!(decoder.current_frame(), 144);
+}
+
+#[test]
+fn frame_range_seek_uses_relative_positions_and_stops_at_the_range_end() {
+    let sample_rate = 48_000u32;
+    let frames = u64::from(sample_rate) * 12;
+    let wav = synth_wav(sample_rate, 1, frames, |frame, _| {
+        frame as f64 / frames as f64 * 2.0 - 1.0
+    });
+    let fixture = TempAudio::new("wav", &wav);
+    let source = OpenedMediaSource::open_local(fixture.path_str(), None).expect("open source");
+    let builder = StreamingDecoder::probe_opened_source(source, None).expect("probe source");
+    let range_start = u64::from(sample_rate) * 4;
+    let range_end = u64::from(sample_rate) * 6;
+    let mut decoder = builder
+        .with_frame_range(range_start, range_end)
+        .expect("set frame range")
+        .build()
+        .expect("build ranged decoder");
+
+    let before_invalid_seek = decoder.current_frame();
+    assert!(decoder.seek(f64::NAN).is_err());
+    assert_eq!(decoder.current_frame(), before_invalid_seek);
+
+    decoder.seek(1.0).expect("seek relative to range");
+    let realized_relative_frame = decoder.current_frame();
+    assert!(
+        realized_relative_frame.abs_diff(u64::from(sample_rate))
+            <= StreamingDecoder::SEEK_COARSE_TOLERANCE_FRAMES,
+        "ranged seek reported frame {realized_relative_frame}, expected near {sample_rate}"
+    );
+
+    let samples = decode_all_samples(&mut decoder);
+    assert!(
+        samples.len() as u64
+            <= u64::from(sample_rate) + StreamingDecoder::SEEK_COARSE_TOLERANCE_FRAMES,
+        "ranged decode returned {} samples beyond the relative seek",
+        samples.len()
+    );
+    assert_eq!(decoder.current_frame(), range_end - range_start);
 }
 
 #[test]

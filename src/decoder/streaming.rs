@@ -41,6 +41,8 @@ pub struct StreamingDecoder {
     raw_total_frames: Option<u64>,
     gapless_owner: GaplessOwner,
     samples_output: u64,
+    presentation_frames: u64,
+    frame_range: Option<DecoderFrameRange>,
     finished: bool,
     /// True only while the decoder is positioned at the true start of the
     /// stream and the leading `encoder_delay` has not yet been consumed. Set
@@ -53,6 +55,12 @@ pub struct StreamingDecoder {
 
 const DEFAULT_MAX_DECODED_PACKET_FRAMES: u64 = 65_536;
 const DECODED_SAMPLE_BYTES: usize = std::mem::size_of::<f64>();
+
+#[derive(Clone, Copy)]
+struct DecoderFrameRange {
+    start: u64,
+    end: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DecodedBufferSizePlan {
@@ -161,8 +169,10 @@ pub struct StreamingDecoderBuilder {
     /// Observed track metadata. Private for the same reason as
     /// [`StreamingDecoder::info`]; read it through [`Self::info`].
     info: AudioInfo,
+    source_total_frames: Option<u64>,
     raw_total_frames: Option<u64>,
     gapless_owner: GaplessOwner,
+    frame_range: Option<DecoderFrameRange>,
     staging_frames: u64,
     cancel_token: Option<DecodeCancelToken>,
 }
@@ -171,6 +181,48 @@ impl StreamingDecoderBuilder {
     /// Observed track metadata for the probed source.
     pub fn info(&self) -> &AudioInfo {
         &self.info
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_total_frames_for_test(&mut self) {
+        self.info.total_frames = None;
+        self.source_total_frames = None;
+    }
+
+    /// Restrict decoded presentation PCM to the half-open source-frame range
+    /// `[start_frame, end_frame)`. Frames are counted after codec gapless trim.
+    ///
+    /// A range requires a known source frame count so its bounds and reported
+    /// duration are exact. The decoder still seeks and decodes on its worker
+    /// thread, not in an audio callback. A later call on the returned builder
+    /// replaces this range and validates against the original source length.
+    pub fn with_frame_range(
+        mut self,
+        start_frame: u64,
+        end_frame: u64,
+    ) -> Result<Self, DecoderError> {
+        if start_frame >= end_frame {
+            return Err(DecoderError::Decoder(
+                "frame range must have positive length".to_string(),
+            ));
+        }
+        let total_frames = self.source_total_frames.ok_or_else(|| {
+            DecoderError::Decoder("frame range requires a known source frame count".to_string())
+        })?;
+        if end_frame > total_frames {
+            return Err(DecoderError::Decoder(
+                "frame range extends past the decoded source".to_string(),
+            ));
+        }
+
+        let frames = end_frame - start_frame;
+        self.info.total_frames = Some(frames);
+        self.info.duration_secs = Some(frames as f64 / f64::from(self.info.sample_rate));
+        self.frame_range = Some(DecoderFrameRange {
+            start: start_frame,
+            end: end_frame,
+        });
+        Ok(self)
     }
 
     /// Exact fixed interleaved `f64` staging payload allocated by [`Self::build`].
@@ -216,7 +268,7 @@ impl StreamingDecoderBuilder {
             .ok_or_else(|| DecoderError::Decoder("decoder staging size overflow".to_string()))?;
         let sample_buf = vec![0.0; staging_samples];
 
-        Ok(StreamingDecoder {
+        let mut decoder = StreamingDecoder {
             format_reader: self.format_reader,
             decoder,
             track_id: self.track_id,
@@ -227,10 +279,18 @@ impl StreamingDecoderBuilder {
             raw_total_frames: self.raw_total_frames,
             gapless_owner: self.gapless_owner,
             samples_output: 0,
+            presentation_frames: 0,
+            frame_range: self.frame_range,
             finished: false,
             at_stream_start: self.gapless_owner.uses_track_fallback(),
             cancel_token: self.cancel_token,
-        })
+        };
+        if let Some(range) = decoder.frame_range {
+            if range.start != 0 {
+                decoder.seek(0.0)?;
+            }
+        }
+        Ok(decoder)
     }
 }
 
@@ -414,8 +474,10 @@ impl StreamingDecoder {
             track_time_base,
             track_start_ts,
             info,
+            source_total_frames: total_frames,
             raw_total_frames,
             gapless_owner,
+            frame_range: None,
             staging_frames,
             cancel_token,
         })
@@ -555,8 +617,28 @@ impl StreamingDecoder {
                 }
             }
 
-            let appended = end - start;
-            self.samples_output += appended as u64;
+            let packet_frames = ((end - start) / channels) as u64;
+            self.samples_output += packet_frames * channels as u64;
+
+            let packet_start = self.presentation_frames;
+            self.presentation_frames = self.presentation_frames.saturating_add(packet_frames);
+            if let Some(range) = self.frame_range {
+                let keep_start = packet_start.max(range.start);
+                let keep_end = self.presentation_frames.min(range.end);
+                if keep_start >= keep_end {
+                    if packet_start >= range.end {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    continue;
+                }
+
+                start += ((keep_start - packet_start) as usize) * channels;
+                end = start + ((keep_end - keep_start) as usize) * channels;
+                if keep_end == range.end {
+                    self.finished = true;
+                }
+            }
             return Ok(Some((start, end)));
         }
     }
@@ -611,7 +693,12 @@ impl StreamingDecoder {
     pub fn decode_all(&mut self) -> Result<Vec<f64>, DecoderError> {
         let (max_memory_mb, max_memory_bytes) = configured_decode_memory_limit();
 
-        let initial_size = if let Some(total_frames) = self.raw_total_frames {
+        let planned_frames = if self.frame_range.is_some() {
+            self.info.total_frames
+        } else {
+            self.raw_total_frames
+        };
+        let initial_size = if let Some(total_frames) = planned_frames {
             let size = DecodedBufferSizePlan::from_frames(total_frames, self.info.channels)?;
             if size.bytes > max_memory_bytes {
                 return Err(DecoderError::Decoder(format!(
@@ -678,7 +765,15 @@ impl StreamingDecoder {
     /// preroll according to their codec state.
     pub fn seek(&mut self, time_secs: f64) -> Result<(), DecoderError> {
         use symphonia::core::formats::SeekTo;
-        let time = Time::try_from_secs_f64(time_secs)
+        if self.frame_range.is_some() && !time_secs.is_finite() {
+            return Err(DecoderError::Decoder("invalid seek time".to_string()));
+        }
+        let source_time_secs = self.frame_range.map_or(time_secs, |range| {
+            let start_secs = range.start as f64 / f64::from(self.info.sample_rate);
+            let end_secs = range.end as f64 / f64::from(self.info.sample_rate);
+            (start_secs + time_secs.max(0.0)).min(end_secs)
+        });
+        let time = Time::try_from_secs_f64(source_time_secs)
             .ok_or_else(|| DecoderError::Decoder("invalid seek time".to_string()))?;
         let seek_to = SeekTo::Time {
             time,
@@ -702,6 +797,11 @@ impl StreamingDecoder {
                 DecoderError::Decoder("seek timestamp overflows frame position".to_string())
             })?;
         self.samples_output = frame_offset.saturating_mul(self.info.channels as u64);
+        self.presentation_frames = if self.gapless_owner.uses_track_fallback() {
+            frame_offset.saturating_sub(u64::from(self.info.encoder_delay))
+        } else {
+            frame_offset
+        };
         self.at_stream_start = false;
 
         Ok(())
@@ -740,6 +840,12 @@ impl StreamingDecoder {
     /// native MP3/Vorbis owners count presentation frames. For codecs without
     /// gapless metadata the two domains coincide.
     pub fn current_frame(&self) -> u64 {
+        if let Some(range) = self.frame_range {
+            return self
+                .presentation_frames
+                .min(range.end)
+                .saturating_sub(range.start);
+        }
         let channels = self.info.channels.max(1) as u64;
         self.samples_output / channels
     }

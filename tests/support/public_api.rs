@@ -114,11 +114,25 @@ pub fn assert_matrix_matches_baseline(root: &std::path::Path, package: &str, mat
         ),
     }
 
+    let configured_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from);
+    let target_dir = configured_target_dir.map_or_else(
+        || root.join(matrix.target_dir),
+        |target_root| {
+            let matrix_dir = std::path::Path::new(matrix.target_dir)
+                .file_name()
+                .expect("public API target directory must have a final component");
+            target_root
+                .join("public-api")
+                .join(package)
+                .join(matrix_dir)
+        },
+    );
+
     let rustdoc_json = rustdoc_json::Builder::default()
         .toolchain(PINNED_NIGHTLY)
         .manifest_path(root.join("Cargo.toml"))
         .package(package)
-        .target_dir(root.join(matrix.target_dir))
+        .target_dir(target_dir)
         .all_features(matrix.all_features)
         .no_default_features(matrix.no_default_features)
         .features(matrix.features)

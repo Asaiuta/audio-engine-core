@@ -1042,6 +1042,7 @@ impl audio_engine_core::decoder::StreamingDecoderBuilder
 pub fn audio_engine_core::decoder::StreamingDecoderBuilder::build(self) -> core::result::Result<audio_engine_core::StreamingDecoder, audio_engine_core::decoder::DecoderError>
 pub fn audio_engine_core::decoder::StreamingDecoderBuilder::info(&self) -> &audio_engine_core::decoder::AudioInfo
 pub fn audio_engine_core::decoder::StreamingDecoderBuilder::staging_buffer_bytes(&self) -> core::result::Result<usize, audio_engine_core::decoder::DecoderError>
+pub fn audio_engine_core::decoder::StreamingDecoderBuilder::with_frame_range(self, u64, u64) -> core::result::Result<Self, audio_engine_core::decoder::DecoderError>
 impl core::marker::Freeze for audio_engine_core::decoder::StreamingDecoderBuilder
 impl core::marker::Send for audio_engine_core::decoder::StreamingDecoderBuilder
 impl core::marker::Sync for audio_engine_core::decoder::StreamingDecoderBuilder

@@ -108,7 +108,39 @@ pub fn analyze_automix_with_cancel(
     options: AutomixAnalysisOptions,
     cancel_token: Option<DecodeCancelToken>,
 ) -> Result<AutomixAnalysis, AutomixError> {
-    let mut decoder = open_decoder(location, credentials.as_ref(), cancel_token.clone())?;
+    analyze_automix_with_optional_frame_range(location, credentials, options, cancel_token, None)
+}
+
+/// Analyze an exact half-open source-frame range.
+pub fn analyze_automix_with_frame_range(
+    location: MediaLocation,
+    credentials: Option<HttpCredentials>,
+    options: AutomixAnalysisOptions,
+    frame_range: Range<u64>,
+    cancel_token: Option<DecodeCancelToken>,
+) -> Result<AutomixAnalysis, AutomixError> {
+    analyze_automix_with_optional_frame_range(
+        location,
+        credentials,
+        options,
+        cancel_token,
+        Some(frame_range),
+    )
+}
+
+fn analyze_automix_with_optional_frame_range(
+    location: MediaLocation,
+    credentials: Option<HttpCredentials>,
+    options: AutomixAnalysisOptions,
+    cancel_token: Option<DecodeCancelToken>,
+    frame_range: Option<Range<u64>>,
+) -> Result<AutomixAnalysis, AutomixError> {
+    let mut decoder = open_decoder(
+        location,
+        credentials.as_ref(),
+        cancel_token.clone(),
+        frame_range,
+    )?;
     let canceled = || {
         cancel_token
             .as_ref()
@@ -135,7 +167,7 @@ pub fn analyze_automix_with_descriptors(
     options: AutomixAnalysisOptions,
     cancel_token: Option<DecodeCancelToken>,
 ) -> Result<AutomixDescriptorAnalysis, AutomixError> {
-    let mut decoder = open_decoder(location, credentials.as_ref(), cancel_token.clone())?;
+    let mut decoder = open_decoder(location, credentials.as_ref(), cancel_token.clone(), None)?;
     let canceled = || {
         cancel_token
             .as_ref()
@@ -159,6 +191,7 @@ fn open_decoder(
     location: MediaLocation,
     credentials: Option<&HttpCredentials>,
     cancel_token: Option<DecodeCancelToken>,
+    frame_range: Option<Range<u64>>,
 ) -> Result<StreamingDecoder, AutomixError> {
     if cancel_token
         .as_ref()
@@ -166,11 +199,16 @@ fn open_decoder(
     {
         return Err(AutomixError::Canceled);
     }
-    Ok(StreamingDecoder::open_with_credentials_and_cancel(
+    let opened = audio_engine_core::decoder::OpenedMediaSource::open_with_credentials_and_cancel(
         location,
         credentials,
-        cancel_token,
-    )?)
+        cancel_token.clone(),
+    )?;
+    let mut builder = StreamingDecoder::probe_opened_source(opened, cancel_token)?;
+    if let Some(frame_range) = frame_range {
+        builder = builder.with_frame_range(frame_range.start, frame_range.end)?;
+    }
+    Ok(builder.build()?)
 }
 
 pub(super) fn analyze_decoder<D: AnalysisDecoder>(

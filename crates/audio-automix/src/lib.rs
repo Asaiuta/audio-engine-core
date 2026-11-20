@@ -25,7 +25,10 @@ mod tempo;
 
 use audio_engine_core::decoder::DecoderError;
 use audio_engine_core::processor::ProcessError;
-pub use decode::{analyze_automix, analyze_automix_with_cancel, analyze_automix_with_descriptors};
+pub use decode::{
+    analyze_automix, analyze_automix_with_cancel, analyze_automix_with_descriptors,
+    analyze_automix_with_frame_range,
+};
 pub use descriptors::{
     AutomixDescriptorAnalysis, DescriptorCoverageStatus, DescriptorMetricSummary, DescriptorReport,
     DescriptorReportConfig, DescriptorSegment, DescriptorSegmentRole, DescriptorSignal,
@@ -95,8 +98,9 @@ pub struct AutomixAnalysis {
     /// This is the placement timeline, not the decoded-coverage duration: it
     /// is taken from container metadata when plausible, else derived from the
     /// total frame count, and falls back to the analyzed head span when
-    /// neither is available. In [`AutomixAnalysisMode::Full`] the interior
-    /// between the two analyzed windows is never decoded.
+    /// neither is available. Ranged analysis uses the selected segment as its
+    /// timeline origin. In [`AutomixAnalysisMode::Full`] the interior between the
+    /// two analyzed windows is never decoded.
     pub duration: f64,
     /// Requested per-window analysis duration in seconds.
     ///
@@ -117,9 +121,11 @@ pub struct AutomixAnalysis {
     /// Without a fitted grid it can report the available periodicity evidence;
     /// silence/insufficient input produces `None`. v3 thresholds do not apply.
     pub bpm_confidence: Option<f64>,
-    /// First reported beat at or after the analyzed head origin, in absolute
-    /// source seconds. A short isolated head transient can include a fitted
-    /// beat up to 10 ms before the origin; that event is reported at the origin.
+    /// First reported beat at or after the analyzed head origin, in analysis
+    /// timeline seconds. This is the source timeline for un-ranged analysis and
+    /// segment-relative for ranged analysis. A short isolated head transient
+    /// can include a fitted beat up to 10 ms before the origin; that event is
+    /// reported at the origin.
     /// Internal cut snapping and stability retain the unrounded fitted grid.
     /// This is not a downbeat or bar-start claim.
     pub first_beat_pos: Option<f64>,
@@ -135,8 +141,9 @@ pub struct AutomixAnalysis {
     pub loudness: Option<f64>,
     /// True-peak level in dBTP, when measurable.
     pub true_peak_dbtp: Option<f64>,
-    /// Start of the first sustained sound in the head window, in absolute
-    /// source seconds.
+    /// Start of the first sustained sound in the head window, in analysis
+    /// timeline seconds. This is the source timeline for un-ranged analysis
+    /// and segment-relative for ranged analysis.
     ///
     /// Sustained sound means the nominal 20 ms RMS envelope stays at or above -48 dBFS
     /// for at least 100 ms of complete bins (5 bins at exactly 50 Hz). Counts
@@ -145,8 +152,9 @@ pub struct AutomixAnalysis {
     /// the later time at which it was confirmed. Without sustained sound in the
     /// head, this is the head origin (0).
     pub fade_in_pos: f64,
-    /// End of the last sustained sound, in absolute source seconds, capped at
-    /// [`Self::duration`].
+    /// End of the last sustained sound, in analysis timeline seconds, capped
+    /// at [`Self::duration`]. This is the source timeline for un-ranged
+    /// analysis and segment-relative for ranged analysis.
     ///
     /// [`AutomixAnalysisMode::Full`] measures the tail window, or the head
     /// when the whole track fits in it. Once sound is latched, silence means
@@ -180,7 +188,9 @@ pub struct AutomixAnalysis {
     /// 24-hour `MAX_DECLARED_DURATION_SEC` cap, so a file declaring an absurd
     /// duration cannot size this vector.
     pub energy_profile: Vec<f64>,
-    /// Corroborated bass breakdown/re-entry candidate in absolute source seconds.
+    /// Corroborated bass breakdown/re-entry candidate in analysis timeline
+    /// seconds. This is the source timeline for un-ranged analysis and
+    /// segment-relative for ranged analysis.
     ///
     /// Requires complete head-envelope support: 2 s of earlier bass, a 4 s
     /// breakdown with a sustained final 1 s bass dip, and 2 s of re-entry.

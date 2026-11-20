@@ -416,6 +416,38 @@ fn analyze_wav_bytes(wav: &[u8], mode: AutomixAnalysisMode) -> AutomixAnalysis {
     .expect("analyze span fixture")
 }
 
+#[test]
+fn automix_frame_range_uses_segment_as_its_analysis_timeline() {
+    let fixture = TempAudio::wav(&span_wav(12.0, &[(3.0, 6.0, dbfs(-20.0))]));
+    let analysis = analyze_automix_with_frame_range(
+        MediaLocation::local(fixture.path_string()),
+        None,
+        AutomixAnalysisOptions {
+            mode: AutomixAnalysisMode::Head,
+            max_analyze_time_sec: MIN_ANALYZE_TIME_SEC,
+        },
+        16_000..64_000,
+        None,
+    )
+    .expect("analyze selected source frames");
+
+    assert_eq!(analysis.duration, 6.0);
+    assert_eq!(analysis.analyze_window, MIN_ANALYZE_TIME_SEC);
+    assert!(
+        (analysis.fade_in_pos - 1.0).abs() < 0.1,
+        "fade-in should be one second from the selected segment origin, got {}",
+        analysis.fade_in_pos
+    );
+    assert!(analyze_automix_with_frame_range(
+        MediaLocation::local(fixture.path_string()),
+        None,
+        AutomixAnalysisOptions::default(),
+        64_000..64_000,
+        None,
+    )
+    .is_err());
+}
+
 fn analyze_spans(
     duration_sec: f64,
     spans: &[(f64, f64, f64)],
