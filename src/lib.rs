@@ -155,6 +155,9 @@ pub use processor::{
 };
 
 /// Loudness-database persistence types (requires the `loudness-db` feature).
+#[cfg(feature = "stretch")]
+pub use processor::{StretchCycle, StretchError, StretchProcessor};
+
 #[cfg(feature = "loudness-db")]
 pub use loudness_db::{
     DatabaseStats, LoudnessDatabase, LoudnessDatabaseError, LoudnessSourceIdentity, TrackLoudness,

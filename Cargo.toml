@@ -57,6 +57,7 @@ windowfunctions = { version = "0.1", optional = true }
 rubato = { version = "4.0", optional = true }
 rustfft = "6.2"
 realfft = "3.5"
+timestretch-core = { version = "=0.16.0", default-features = false, optional = true }
 ebur128 = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 log = "0.4"
@@ -93,6 +94,9 @@ rubato = ["dep:windowfunctions"]
 # Benchmark-only: compile the raw upstream Rubato FFT control into the resampler
 # comparison probe (--all-features picks this up automatically).
 raw-rubato = ["dep:rubato"]
+# Worker-side time stretching and independent pitch adjustment. This is
+# opt-in because its kernel has indivisible work that exceeds callback periods.
+stretch = ["dep:timestretch-core"]
 
 [dev-dependencies]
 assert_no_alloc = "1.1"

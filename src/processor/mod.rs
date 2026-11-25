@@ -43,6 +43,13 @@ mod output_chain;
 mod resampler;
 mod saturation;
 
+/// Worker-side, cycle-driven time-stretch processing.
+///
+/// Enable the stretch feature to use this module. Its kernel has indivisible
+/// work and is intended for a worker thread, not the audio callback.
+#[cfg(feature = "stretch")]
+pub mod stretch;
+
 // New unified abstraction modules
 pub mod adapters;
 pub mod downmix;
@@ -73,6 +80,8 @@ pub use output_chain::{
 };
 pub use resampler::{Resampler, ResamplerError, StreamingResampler, RESAMPLER_BACKEND_NAME};
 pub use saturation::{Saturation, SaturationQuality, SaturationSettings, SaturationType};
+#[cfg(feature = "stretch")]
+pub use stretch::{StretchCycle, StretchError, StretchProcessor};
 // Re-export unified abstraction types
 pub use adapters::{
     ConvolverControl, ConvolverProcessor, ConvolverStatus, CrossfeedProcessor,

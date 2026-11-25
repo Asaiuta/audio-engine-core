@@ -22,6 +22,16 @@ const RUBATO_ONLY: Matrix = Matrix {
     target_dir: "target/public-api/rubato",
 };
 
+/// Exercises the optional worker API without requiring the native SoXR library.
+const RUBATO_STRETCH: Matrix = Matrix {
+    label: "--no-default-features --features rubato,stretch",
+    snapshot: "tests/public-api-rubato-stretch.txt",
+    all_features: false,
+    no_default_features: true,
+    features: &["rubato", "stretch"],
+    target_dir: "target/public-api/rubato-stretch",
+};
+
 /// The surface downstream crates get from a plain dependency line.
 ///
 /// This is not redundant with the other two. `ALL_FEATURES` enables `soxr`,
@@ -51,6 +61,11 @@ fn all_features_surface_matches_the_committed_baseline() {
 #[test]
 fn rubato_only_surface_matches_the_committed_baseline() {
     assert_matrix_matches_baseline(&crate_root(), "audio-engine-core", &RUBATO_ONLY);
+}
+
+#[test]
+fn rubato_stretch_surface_matches_the_committed_baseline() {
+    assert_matrix_matches_baseline(&crate_root(), "audio-engine-core", &RUBATO_STRETCH);
 }
 
 #[test]

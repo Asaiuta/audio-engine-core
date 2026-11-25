@@ -534,10 +534,12 @@ The main Cargo features are:
 | `loudness-db` |    ✓    | SQLite-backed loudness metadata persistence |
 | `rubato`      |    ✓    | CoreSinc, the owned quality-aware resampler |
 | `soxr`        |         | Native SoXR / SoX VHQ resampling            |
+| `stretch`     |         | Worker-side time-stretch and pitch shifting  |
 | `raw-rubato`  |         | Upstream Rubato control for benchmarks      |
 
-The first three runtime features are enabled by default. `raw-rubato` only
-enables the benchmark control; a runtime resampler backend is still required.
+The first three runtime features are enabled by default. `soxr` and `stretch`
+are opt-in runtime features. `raw-rubato` only enables the benchmark control;
+a runtime resampler backend is still required.
 The default resampler is **CoreSinc**, the owned pure-Rust backend: it needs
 no native resampler library or vcpkg/pkg-config probe and carries no
 LGPL-2.1 linking obligation.
@@ -575,6 +577,19 @@ top of the default feature set is enough to get the native backend back.
 `StreamingResampler` preserves `Send`, `Sync`, `UnwindSafe`, and `RefUnwindSafe`
 under either backend. Advancing or resetting a stream requires `&mut self`;
 the pure-Rust processing path uses preallocated storage without locks.
+
+### `stretch`
+
+Enables `processor::stretch::StretchProcessor`, an opaque, exact-demand cycle
+adapter over the pinned `timestretch-core = 0.16.0` kernel. The dependency's
+default features are disabled. It supports mono or stereo at 44.1, 48, and
+96 kHz, with speed and pitch ratios in `0.5..=2.0`.
+
+Construction, ratio changes, cycle processing, and teardown belong on a worker
+or control thread. A cycle has indivisible work and can exceed an audio callback
+period, so this processor does not implement `StreamingProcessor` and is not a
+`DspChain` stage. Applications retain source windows, source-frame mapping,
+delivery queues, transport, and playback transitions.
 
 ---
 
