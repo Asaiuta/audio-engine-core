@@ -19,7 +19,12 @@ use support::{
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const CHANNEL_COUNTS: [usize; 2] = [2, 6];
-const THROUGHPUT_IR_FRAMES: [usize; 7] = [256, 2_048, 4_097, 8_192, 16_384, 32_768, 65_536];
+const SHORT_IR_CHANNEL_COUNTS: [usize; 3] = [1, 2, 6];
+const SHORT_IR_THROUGHPUT_FRAMES: usize = 64;
+const THROUGHPUT_IR_FRAMES: [usize; 20] = [
+    1, 2, 4, 5, 8, 16, 32, 64, 128, 256, 2_047, 2_048, 2_049, 4_095, 4_096, 4_097, 8_192, 16_384,
+    32_768, 65_536,
+];
 const CALLBACK_IR_FRAMES: [usize; 5] = [4_097, 8_192, 16_384, 32_768, 65_536];
 const CALLBACK_FRAMES: [usize; 4] = [64, 128, 256, 512];
 const WARMUP_ITERATIONS: usize = 4;
@@ -30,6 +35,8 @@ struct ConvolverConditions {
     partition_threshold: usize,
     partition_size: usize,
     throughput_frames: usize,
+    short_ir_throughput_frames: usize,
+    short_ir_channel_counts: Vec<usize>,
     throughput_ir_frames: Vec<usize>,
     callback_ir_frames: Vec<usize>,
     callback_frames: Vec<usize>,
@@ -206,6 +213,8 @@ fn main() -> Result<(), String> {
         partition_threshold: PARTITIONED_CONVOLUTION_IR_THRESHOLD,
         partition_size: PARTITIONED_CONVOLUTION_PARTITION_SIZE,
         throughput_frames,
+        short_ir_throughput_frames: SHORT_IR_THROUGHPUT_FRAMES,
+        short_ir_channel_counts: SHORT_IR_CHANNEL_COUNTS.to_vec(),
         throughput_ir_frames: THROUGHPUT_IR_FRAMES.to_vec(),
         callback_ir_frames: CALLBACK_IR_FRAMES.to_vec(),
         callback_frames: CALLBACK_FRAMES.to_vec(),
@@ -214,7 +223,8 @@ fn main() -> Result<(), String> {
         callback_partition_cycles,
         trials,
         warmup_iterations: WARMUP_ITERATIONS,
-        coverage: "steady_state_throughput+long_ir_callback_burst".to_string(),
+        coverage: "steady_state_throughput+short_ir_64_frame_controls+long_ir_callback_burst"
+            .to_string(),
         excludes: ["callback_chain", "device_write", "ir_construction"]
             .into_iter()
             .map(str::to_string)
@@ -235,6 +245,15 @@ fn main() -> Result<(), String> {
                 trials,
             )?);
         }
+    }
+    for channels in SHORT_IR_CHANNEL_COUNTS {
+        cases.push(benchmark_throughput(
+            channels,
+            1,
+            SHORT_IR_THROUGHPUT_FRAMES,
+            throughput_iterations(throughput_base_iterations, 1),
+            trials,
+        )?);
     }
     for ir_frames in CALLBACK_IR_FRAMES {
         for channels in CHANNEL_COUNTS {

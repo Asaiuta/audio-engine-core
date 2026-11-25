@@ -26,10 +26,14 @@ pub const PARTITIONED_CONVOLUTION_IR_THRESHOLD: usize = 4_096;
 /// Base partition size used by the long-IR convolution path.
 pub const PARTITIONED_CONVOLUTION_PARTITION_SIZE: usize = 1_024;
 
+/// Direct accumulation is cheaper than an FFT for this bounded short-FIR range.
+/// The crossover is guarded by `audio_convolver_perf` cases from 1 through 32 taps.
+const DIRECT_CONVOLUTION_MAX_IR_FRAMES: usize = 4;
+
 /// Runtime convolution strategy selected for an [`FFTConvolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvolutionStrategy {
-    /// Classic single-kernel overlap-save convolution.
+    /// Direct accumulation for very short IRs and overlap-save for other short IRs.
     OverlapSave,
     /// Head/tail partitioned convolution, with a larger late tier for long IRs.
     Partitioned,
@@ -49,6 +53,7 @@ pub struct FFTConvolver {
 enum ConvolverEngine {
     OverlapSave(OverlapSaveConvolver),
     Partitioned(Box<PartitionedConvolver>),
+    Direct(DirectConvolver),
 }
 
 impl FFTConvolver {
@@ -70,7 +75,9 @@ impl FFTConvolver {
         channels: usize,
         ir_len_per_ch: usize,
     ) -> Result<Self, ProcessError> {
-        let engine = if ir_len_per_ch > PARTITIONED_CONVOLUTION_IR_THRESHOLD {
+        let engine = if ir_len_per_ch <= DIRECT_CONVOLUTION_MAX_IR_FRAMES {
+            ConvolverEngine::Direct(DirectConvolver::new(ir_data, channels, ir_len_per_ch))
+        } else if ir_len_per_ch > PARTITIONED_CONVOLUTION_IR_THRESHOLD {
             ConvolverEngine::Partitioned(Box::new(PartitionedConvolver::new(ir_data, channels)?))
         } else {
             ConvolverEngine::OverlapSave(OverlapSaveConvolver::new(ir_data, channels))
@@ -82,6 +89,7 @@ impl FFTConvolver {
     /// Get the IR length per channel.
     pub fn ir_length(&self) -> usize {
         match &self.engine {
+            ConvolverEngine::Direct(engine) => engine.ir_len,
             ConvolverEngine::OverlapSave(engine) => engine.ir_length(),
             ConvolverEngine::Partitioned(engine) => engine.ir_length(),
         }
@@ -90,14 +98,19 @@ impl FFTConvolver {
     /// Number of interleaved channels this kernel was configured to process.
     pub fn channels(&self) -> usize {
         match &self.engine {
+            ConvolverEngine::Direct(engine) => engine.channels,
             ConvolverEngine::OverlapSave(engine) => engine.channels,
             ConvolverEngine::Partitioned(engine) => engine.channels,
         }
     }
 
-    /// Get the largest FFT size used by the active engine.
+    /// Get the transform size associated with the active short/long convolution path.
+    ///
+    /// Very short direct-FIR kernels report their equivalent overlap-save size so
+    /// existing diagnostics retain the same value for the same IR geometry.
     pub fn fft_size(&self) -> usize {
         match &self.engine {
+            ConvolverEngine::Direct(engine) => engine.fft_size,
             ConvolverEngine::OverlapSave(engine) => engine.fft_size(),
             ConvolverEngine::Partitioned(engine) => engine.fft_size(),
         }
@@ -106,6 +119,7 @@ impl FFTConvolver {
     /// Return the selected convolution strategy.
     pub fn strategy(&self) -> ConvolutionStrategy {
         match &self.engine {
+            ConvolverEngine::Direct(_) => ConvolutionStrategy::OverlapSave,
             ConvolverEngine::OverlapSave(_) => ConvolutionStrategy::OverlapSave,
             ConvolverEngine::Partitioned(_) => ConvolutionStrategy::Partitioned,
         }
@@ -114,6 +128,7 @@ impl FFTConvolver {
     /// Return the base partition size for long-IR mode.
     pub fn partition_size(&self) -> Option<usize> {
         match &self.engine {
+            ConvolverEngine::Direct(_) => None,
             ConvolverEngine::OverlapSave(_) => None,
             ConvolverEngine::Partitioned(engine) => Some(engine.partition_size()),
         }
@@ -122,6 +137,7 @@ impl FFTConvolver {
     /// Reset internal state. Call this when starting a new track to avoid artifacts.
     pub fn reset(&mut self) {
         match &mut self.engine {
+            ConvolverEngine::Direct(engine) => engine.reset(),
             ConvolverEngine::OverlapSave(engine) => engine.reset(),
             ConvolverEngine::Partitioned(engine) => engine.reset(),
         }
@@ -147,6 +163,10 @@ impl FFTConvolver {
         output: &mut [f64],
     ) -> Result<(), ProcessError> {
         match &mut self.engine {
+            ConvolverEngine::Direct(engine) => {
+                engine.process_into(input, output);
+                Ok(())
+            }
             ConvolverEngine::OverlapSave(engine) => {
                 engine.process_into(input, output);
                 Ok(())
@@ -193,6 +213,10 @@ impl FFTConvolver {
     #[inline]
     fn process_inplace_validated(&mut self, buf: &mut [f64]) -> Result<(), ProcessError> {
         match &mut self.engine {
+            ConvolverEngine::Direct(engine) => {
+                engine.process_inplace(buf);
+                Ok(())
+            }
             ConvolverEngine::OverlapSave(engine) => {
                 engine.process_inplace(buf);
                 Ok(())
@@ -272,6 +296,16 @@ impl FFTConvolver {
             return self.process_inplace_validated(buf);
         }
         match &mut self.engine {
+            ConvolverEngine::Direct(engine) => {
+                engine.process_inplace_with_wet_transition(
+                    buf,
+                    start_frame,
+                    total_frames,
+                    start_wet,
+                    target_wet,
+                );
+                Ok(())
+            }
             ConvolverEngine::OverlapSave(engine) => {
                 engine.process_inplace_with_wet_transition(
                     buf,
@@ -668,6 +702,119 @@ impl OverlapSaveConvolver {
                     buf[index] = dry.mul_add(1.0 - wet, filtered * wet);
                 }
                 processed_frames += chunk_len;
+            }
+        }
+    }
+}
+
+/// Stateful direct FIR kernel used for very short impulse responses.
+///
+/// Each channel owns a power-of-two ring for prior input samples. Its size is
+/// bounded by the short-FIR threshold and all processing remains allocation-free.
+#[derive(Clone)]
+struct DirectConvolver {
+    channels: usize,
+    ir_len: usize,
+    fft_size: usize,
+    impulse_responses: Vec<Vec<f64>>,
+    input_history: Vec<Vec<f64>>,
+    history_cursors: Vec<usize>,
+    history_mask: usize,
+}
+
+impl DirectConvolver {
+    fn new(ir_data: &[f64], channels: usize, ir_len: usize) -> Self {
+        let history_capacity = (ir_len - 1).max(1).next_power_of_two();
+        let mut impulse_responses = Vec::with_capacity(channels);
+        let mut input_history = Vec::with_capacity(channels);
+
+        for channel in 0..channels {
+            let impulse_response = (0..ir_len)
+                .map(|tap| ir_data[tap * channels + channel])
+                .collect();
+            impulse_responses.push(impulse_response);
+            input_history.push(vec![0.0; history_capacity]);
+        }
+
+        Self {
+            channels,
+            ir_len,
+            fft_size: (ir_len * 2).next_power_of_two(),
+            impulse_responses,
+            input_history,
+            history_cursors: vec![0; channels],
+            history_mask: history_capacity - 1,
+        }
+    }
+
+    fn reset(&mut self) {
+        for history in &mut self.input_history {
+            history.fill(0.0);
+        }
+        self.history_cursors.fill(0);
+    }
+
+    #[inline]
+    fn process_sample(&mut self, channel: usize, current: f64) -> f64 {
+        let impulse_response = &self.impulse_responses[channel];
+        let history = &mut self.input_history[channel];
+        let cursor = self.history_cursors[channel];
+        let mut output = current * impulse_response[0];
+
+        for (tap, &coefficient) in impulse_response.iter().enumerate().skip(1) {
+            let history_index = cursor.wrapping_sub(tap) & self.history_mask;
+            output += history[history_index] * coefficient;
+        }
+
+        if impulse_response.len() > 1 {
+            history[cursor] = current;
+            self.history_cursors[channel] = cursor.wrapping_add(1) & self.history_mask;
+        }
+
+        output
+    }
+
+    #[inline]
+    fn process_into(&mut self, input: &[f64], output: &mut [f64]) {
+        let total_frames = input.len() / self.channels;
+        for channel in 0..self.channels {
+            for frame in 0..total_frames {
+                let index = frame * self.channels + channel;
+                output[index] = self.process_sample(channel, input[index]);
+            }
+        }
+    }
+
+    #[inline]
+    fn process_inplace(&mut self, buf: &mut [f64]) {
+        let total_frames = buf.len() / self.channels;
+        for channel in 0..self.channels {
+            for frame in 0..total_frames {
+                let index = frame * self.channels + channel;
+                let current = buf[index];
+                buf[index] = self.process_sample(channel, current);
+            }
+        }
+    }
+
+    #[inline]
+    fn process_inplace_with_wet_transition(
+        &mut self,
+        buf: &mut [f64],
+        start_frame: usize,
+        total_frames: usize,
+        start_wet: f64,
+        target_wet: f64,
+    ) {
+        let total = buf.len() / self.channels;
+        for channel in 0..self.channels {
+            for frame_offset in 0..total {
+                let index = frame_offset * self.channels + channel;
+                let dry = buf[index];
+                let filtered = self.process_sample(channel, dry);
+                let frame = start_frame.saturating_add(frame_offset);
+                let wet = transition_weight(frame, total_frames, start_wet, target_wet);
+                buf[index] = dry.mul_add(1.0 - wet, filtered * wet);
             }
         }
     }

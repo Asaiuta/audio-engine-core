@@ -1155,15 +1155,49 @@ labeled music corpus rather than pre-freezing an always-empty DTO shape.
 
 ### FFT convolution routing
 
-`FFTConvolver` keeps the existing overlap-save path for impulse responses up to
-4096 taps per channel, which covers the current FIR EQ tap counts. Longer IRs
-route to a 1024-frame partitioned tail with an overlap-save head so
-room/reverb-length responses avoid one very large callback FFT. Older tail
-spectral passes are accumulated through a deterministic frame-position
-schedule while the partition fills; the newest pass and inverse FFT complete
-the next tail block at the boundary. This keeps the result independent of
-callback chunking and leaves only preallocated, bounded work on the realtime
-path.
+`FFTConvolver` uses direct FIR accumulation for IRs of up to four taps per
+channel, overlap-save from five through 4096 taps, and a 1024-frame partitioned
+tail for longer IRs. The short direct kernel keeps a fixed per-channel input
+history ring and allocates nothing while processing. It covers one-tap gain
+filters and short FIR kernels before they reach the FFT path. The public
+`strategy()` value classifies both short kernels as `OverlapSave`, and
+`fft_size()` reports the equivalent overlap-save size for stable diagnostics.
+The benchmark keeps that public strategy label; a focused unit test pins the
+private direct/FFT boundary at four/five taps.
+Longer IRs use an overlap-save head so room/reverb-length responses avoid one
+very large callback FFT. Older tail spectral passes are accumulated through a
+deterministic frame-position schedule while the partition fills; the newest
+pass and inverse FFT complete the next tail block at the boundary. This keeps
+the result independent of callback chunking and leaves only preallocated,
+bounded work on the realtime path.
+
+The short-FIR crossover was measured on a 12th Gen Intel Core i5-12500H with
+Rust 1.93.1, Windows MSVC, pinned core 2, full mode and nine trials. At 8192
+frames, `process_into` medians for 2/6 channels were 11.98/12.15 ns per sample
+for one tap, 9.87/10.09 for two taps, and 13.77/12.08 for four taps in the
+baseline. The direct candidate measured 0.67/0.92, 1.64/1.72, and 2.54/2.52
+ns per sample respectively. Across repeated quick and full measurements, the
+four-tap result remained materially faster. Five taps stays on overlap-save.
+
+The full 43-case comparison also covers adjacent four/five-tap routing, 64-frame
+one-tap blocks, FFT-size discontinuities, the 4096/4097 strategy boundary, and
+long-IR callback bursts. Work validation passed for every case. The required
+65536-tap, six-channel, 64-frame callback measured 6.08% p99 and 7.22% maximum
+deadline utilization, below its 40% and 50% limits. The full nine-trial run
+exceeded a 5% comparison limit on two 32768-tap partitioned cases. A 15-trial
+heavy run retained the large 1–4-tap gains, while ten non-direct controls
+exceeded 5% with inconsistent direction across runs. The four/five-tap
+adjacent control stayed within 5%. The wider non-direct timing comparison is
+inconclusive because those results vary between runs. The committed full-mode
+reports and the task research heavy-mode reports retain the trial distributions
+for review.
+
+| Report | Data |
+| --- | --- |
+| Full baseline | [`convolver-short-fir-full-baseline-2026-11-26.json`](data/convolver-short-fir-full-baseline-2026-11-26.json) |
+| Full candidate | [`convolver-short-fir-full-candidate-2026-11-26.json`](data/convolver-short-fir-full-candidate-2026-11-26.json) |
+| FIR EQ baseline | [`fir-eq-short-fir-clean-baseline-2026-11-26.json`](data/fir-eq-short-fir-clean-baseline-2026-11-26.json) |
+| FIR EQ candidate | [`fir-eq-short-fir-candidate-2026-11-26.json`](data/fir-eq-short-fir-candidate-2026-11-26.json) |
 
 The routing and partition size remain exposed as
 `PARTITIONED_CONVOLUTION_IR_THRESHOLD` and

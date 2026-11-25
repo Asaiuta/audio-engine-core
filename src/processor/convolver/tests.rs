@@ -39,6 +39,147 @@ fn test_convolver_stereo() {
 }
 
 #[test]
+fn direct_short_firs_match_the_causal_oracle_across_channels_chunks_and_reset() {
+    for channels in [1, 2, 6] {
+        for ir_frames in 1..=8 {
+            let ir = synthetic_ir(ir_frames, channels);
+            let input = synthetic_input(137, channels);
+            let mut expected = vec![0.0; input.len()];
+            for frame in 0..input.len() / channels {
+                for channel in 0..channels {
+                    let mut sample = input[frame * channels + channel] * ir[channel];
+                    for tap in 1..=frame.min(ir_frames - 1) {
+                        sample += input[(frame - tap) * channels + channel]
+                            * ir[tap * channels + channel];
+                    }
+                    expected[frame * channels + channel] = sample;
+                }
+            }
+
+            let mut into = FFTConvolver::new(&ir, channels).unwrap();
+            assert_eq!(into.strategy(), ConvolutionStrategy::OverlapSave);
+            assert_eq!(into.partition_size(), None);
+            assert_eq!(into.fft_size(), (ir_frames * 2).next_power_of_two());
+
+            let mut actual = vec![0.0; input.len()];
+            let mut frame = 0;
+            for chunk_frames in [1, 7, 31, 3, 96] {
+                if frame == input.len() / channels {
+                    break;
+                }
+                let end = (frame + chunk_frames).min(input.len() / channels);
+                let range = frame * channels..end * channels;
+                into.process_into(&input[range.clone()], &mut actual[range.clone()])
+                    .unwrap();
+                frame = end;
+            }
+            assert_close(&expected, &actual, 1.0e-12);
+
+            let mut inplace = FFTConvolver::new(&ir, channels).unwrap();
+            let mut actual_inplace = input.clone();
+            let mut frame = 0;
+            for chunk_frames in [1, 7, 31, 3, 96] {
+                if frame == input.len() / channels {
+                    break;
+                }
+                let end = (frame + chunk_frames).min(input.len() / channels);
+                inplace
+                    .process_inplace(&mut actual_inplace[frame * channels..end * channels])
+                    .unwrap();
+                frame = end;
+            }
+            assert_close(&expected, &actual_inplace, 1.0e-12);
+
+            let mut reset = FFTConvolver::new(&ir, channels).unwrap();
+            let mut warm = vec![0.0; 43 * channels];
+            reset.process_into(&input[..warm.len()], &mut warm).unwrap();
+            reset.reset();
+            let mut after_reset = vec![0.0; input.len()];
+            reset.process_into(&input, &mut after_reset).unwrap();
+            assert_close(&expected, &after_reset, 1.0e-12);
+        }
+    }
+}
+
+#[test]
+fn direct_short_fir_preserves_wet_ramp_across_calls() {
+    let channels = 2;
+    let ir_frames = 4;
+    let total_frames = 96;
+    let ir = synthetic_ir(ir_frames, channels);
+    let input = synthetic_input(total_frames, channels);
+
+    let mut oracle = FFTConvolver::new(&ir, channels).unwrap();
+    let mut filtered = vec![0.0; input.len()];
+    oracle.process_into(&input, &mut filtered).unwrap();
+
+    let mut convolver = FFTConvolver::new(&ir, channels).unwrap();
+    assert!(matches!(&convolver.engine, ConvolverEngine::Direct(_)));
+    let mut actual = input.clone();
+    let mut frame = 0;
+    for chunk_frames in [19, 23, 54] {
+        let end = frame + chunk_frames;
+        convolver
+            .process_inplace_with_wet_ramp(
+                &mut actual[frame * channels..end * channels],
+                frame,
+                total_frames,
+                true,
+            )
+            .unwrap();
+        frame = end;
+    }
+
+    let expected = input
+        .iter()
+        .zip(&filtered)
+        .enumerate()
+        .map(|(index, (&dry, &wet_sample))| {
+            let frame = index / channels;
+            let wet = transition_weight(frame, total_frames, 0.0, 1.0);
+            dry.mul_add(1.0 - wet, wet_sample * wet)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frame, total_frames);
+    assert_close(&expected, &actual, 1.0e-12);
+}
+
+#[test]
+fn direct_short_fir_processing_and_reset_are_allocation_free() {
+    let channels = 6;
+    let ir = synthetic_ir(4, channels);
+    let mut convolver = FFTConvolver::new(&ir, channels).unwrap();
+    assert!(matches!(&convolver.engine, ConvolverEngine::Direct(_)));
+    let input = synthetic_input(512, channels);
+    let mut output = vec![0.0; input.len()];
+    let mut inplace = input.clone();
+
+    assert_no_alloc::assert_no_alloc(|| {
+        convolver.process_into(&input, &mut output).unwrap();
+        convolver.process_inplace(&mut inplace).unwrap();
+        convolver
+            .process_inplace_with_wet_ramp(&mut inplace, 0, 512, true)
+            .unwrap();
+        convolver.reset();
+    });
+}
+
+#[test]
+fn one_tap_direct_path_keeps_non_finite_values_local_and_preserves_signed_zero() {
+    let mut convolver = FFTConvolver::new(&[2.0], 1).unwrap();
+    let input = [1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0];
+    let mut output = [0.0; 5];
+
+    convolver.process_into(&input, &mut output).unwrap();
+
+    assert_eq!(output[0], 2.0);
+    assert!(output[1].is_nan());
+    assert_eq!(output[2], f64::INFINITY);
+    assert_eq!(output[3], f64::NEG_INFINITY);
+    assert_eq!(output[4].to_bits(), (-0.0f64).to_bits());
+}
+
+#[test]
 fn public_convolver_entries_reject_incomplete_interleaved_geometry() {
     assert!(FFTConvolver::new(&[1.0, 0.5, 0.25], 2).is_err());
 
@@ -93,6 +234,18 @@ fn test_overlap_save_strategy_retained_for_short_ir() {
 
     assert_eq!(conv.strategy(), ConvolutionStrategy::OverlapSave);
     assert_eq!(conv.partition_size(), None);
+}
+
+#[test]
+fn direct_fir_crossover_is_limited_to_four_taps() {
+    for ir_frames in 1..=DIRECT_CONVOLUTION_MAX_IR_FRAMES {
+        let conv = FFTConvolver::new(&vec![0.25; ir_frames], 1).unwrap();
+        assert!(matches!(conv.engine, ConvolverEngine::Direct(_)));
+    }
+    for ir_frames in DIRECT_CONVOLUTION_MAX_IR_FRAMES + 1..=8 {
+        let conv = FFTConvolver::new(&vec![0.25; ir_frames], 1).unwrap();
+        assert!(matches!(conv.engine, ConvolverEngine::OverlapSave(_)));
+    }
 }
 
 #[test]
@@ -596,6 +749,7 @@ fn long_partitioned_ir(channels: usize) -> Vec<f64> {
 fn partitioned_engine(conv: &FFTConvolver) -> &PartitionedConvolver {
     match &conv.engine {
         ConvolverEngine::Partitioned(engine) => engine,
+        ConvolverEngine::Direct(_) => panic!("expected the partitioned engine"),
         ConvolverEngine::OverlapSave(_) => panic!("expected the partitioned engine"),
     }
 }
