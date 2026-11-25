@@ -154,11 +154,11 @@ pub use processor::{
     PARTITIONED_CONVOLUTION_PARTITION_SIZE, RESAMPLER_BACKEND_NAME, SATURATION_TRANSITION_FRAMES,
 };
 
-/// Loudness-database persistence types (requires the `loudness-db` feature).
 #[cfg(feature = "stretch")]
 pub use processor::{StretchCycle, StretchError, StretchProcessor};
 
 #[cfg(feature = "loudness-db")]
+/// Loudness-database persistence types (requires the `loudness-db` feature).
 pub use loudness_db::{
     DatabaseStats, LoudnessDatabase, LoudnessDatabaseError, LoudnessSourceIdentity, TrackLoudness,
     CURRENT_SCAN_VERSION,
