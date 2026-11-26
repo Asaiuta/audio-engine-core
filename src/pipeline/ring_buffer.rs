@@ -4,6 +4,8 @@
 //! has its own home; the historical crate-root `RingBuffer` re-export and the
 //! `pipeline::RingBuffer` path are unchanged.
 
+use thiserror::Error;
+
 /// Simple ring buffer for audio data.
 ///
 /// Uses monotonic counters (frames_written, frames_consumed) for clean overflow
@@ -33,17 +35,56 @@ pub struct RingBuffer {
     overflow_count: u64,
 }
 
+/// Invalid geometry or storage-allocation failure while creating a ring buffer.
+#[derive(Debug, Error)]
+pub enum RingBufferError {
+    /// Ring buffers require at least one frame of storage.
+    #[error("capacity_frames must be greater than zero")]
+    ZeroCapacity,
+    /// Interleaved audio requires at least one channel.
+    #[error("channels must be greater than zero")]
+    ZeroChannels,
+    /// The requested frame and channel counts cannot be represented as a sample count.
+    #[error("ring buffer sample count overflows usize")]
+    CapacityOverflow,
+    /// The requested storage could not be reserved.
+    #[error("failed to reserve ring buffer storage: {0}")]
+    Allocation(#[from] std::collections::TryReserveError),
+}
+
 impl RingBuffer {
     /// Create a ring buffer with fixed interleaved `f64` storage.
+    ///
+    /// Panics when the geometry is invalid or storage cannot be reserved. Use
+    /// [`Self::try_new`] when construction errors must be handled explicitly.
     pub fn new(capacity_frames: usize, channels: usize) -> Self {
-        Self {
-            data: vec![0.0; capacity_frames * channels],
+        Self::try_new(capacity_frames, channels)
+            .expect("RingBuffer::new requires valid geometry and available storage")
+    }
+
+    /// Create a ring buffer, returning invalid geometry or allocation errors.
+    pub fn try_new(capacity_frames: usize, channels: usize) -> Result<Self, RingBufferError> {
+        if capacity_frames == 0 {
+            return Err(RingBufferError::ZeroCapacity);
+        }
+        if channels == 0 {
+            return Err(RingBufferError::ZeroChannels);
+        }
+        let sample_count = capacity_frames
+            .checked_mul(channels)
+            .ok_or(RingBufferError::CapacityOverflow)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(sample_count)?;
+        data.resize(sample_count, 0.0);
+
+        Ok(Self {
+            data,
             capacity_frames,
             channels,
             frames_written: 0,
             frames_consumed: 0,
             overflow_count: 0,
-        }
+        })
     }
 
     /// Write frames to the buffer, returns number of frames written
@@ -61,11 +102,11 @@ impl RingBuffer {
             return (0, None);
         }
 
-        // Check for potential overflow
-        let frames_in_buffer = self.frames_written.saturating_sub(self.frames_consumed);
-        let available_space = self
-            .capacity_frames
-            .saturating_sub(frames_in_buffer as usize);
+        let frames_in_buffer = self
+            .frames_written
+            .saturating_sub(self.frames_consumed)
+            .min(self.capacity_frames as u64) as usize;
+        let available_space = self.capacity_frames - frames_in_buffer;
 
         let overflow_consumed = if frames_to_write > available_space {
             // Overflow detected - advance consumer position to make room
@@ -97,8 +138,12 @@ impl RingBuffer {
 
     /// Read frames from the buffer at a given position
     pub fn read(&self, start_frame: u64, output: &mut [f64]) -> usize {
+        if start_frame < self.oldest_available_frame() || start_frame >= self.frames_written {
+            return 0;
+        }
+
         let frames_to_read = output.len() / self.channels;
-        let available = self.frames_written.saturating_sub(start_frame) as usize;
+        let available = usize::try_from(self.frames_written - start_frame).unwrap_or(usize::MAX);
         let actual_frames = frames_to_read.min(available);
 
         if actual_frames == 0 {
@@ -149,12 +194,19 @@ impl RingBuffer {
 
     /// Update consumed position (call after reading)
     pub fn advance_read_pos(&mut self, frames: u64) {
-        self.frames_consumed = self.frames_consumed.saturating_add(frames);
+        self.frames_consumed = self
+            .frames_consumed
+            .saturating_add(frames)
+            .min(self.frames_written);
     }
 
     /// Get number of frames available for reading from a given position
     pub fn available_frames(&self, read_pos: u64) -> u64 {
-        self.frames_written.saturating_sub(read_pos)
+        if read_pos < self.oldest_available_frame() {
+            0
+        } else {
+            self.frames_written.saturating_sub(read_pos)
+        }
     }
 
     /// Get total frames written
@@ -166,6 +218,13 @@ impl RingBuffer {
     pub fn overflow_count(&self) -> u64 {
         self.overflow_count
     }
+
+    fn oldest_available_frame(&self) -> u64 {
+        self.frames_consumed.max(
+            self.frames_written
+                .saturating_sub(self.capacity_frames as u64),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +233,55 @@ mod tests {
 
     fn samples(frames: usize, channels: usize, start: f64) -> Vec<f64> {
         (0..frames * channels).map(|i| start + i as f64).collect()
+    }
+
+    #[test]
+    fn fallible_constructor_rejects_invalid_geometry() {
+        assert!(matches!(
+            RingBuffer::try_new(0, 2),
+            Err(RingBufferError::ZeroCapacity)
+        ));
+        assert!(matches!(
+            RingBuffer::try_new(4, 0),
+            Err(RingBufferError::ZeroChannels)
+        ));
+        assert!(matches!(
+            RingBuffer::try_new(usize::MAX, 2),
+            Err(RingBufferError::CapacityOverflow)
+        ));
+        assert!(matches!(
+            RingBuffer::try_new(usize::MAX / 2 + 1, 1),
+            Err(RingBufferError::Allocation(_))
+        ));
+    }
+
+    #[test]
+    fn stale_positions_are_unavailable_after_overflow() {
+        let mut buffer = RingBuffer::new(4, 1);
+        let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(buffer.write(&input), (6, Some(2)));
+
+        let mut output = [99.0; 4];
+        assert_eq!(buffer.read(0, &mut output), 0);
+        assert_eq!(output, [99.0; 4]);
+        assert_eq!(buffer.available_frames(0), 0);
+        assert_eq!(buffer.read(2, &mut output), 4);
+        assert_eq!(output, [3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn advancing_read_position_never_moves_past_written_frames() {
+        let mut buffer = RingBuffer::new(4, 1);
+        assert_eq!(buffer.write(&[1.0, 2.0]), (2, None));
+        buffer.advance_read_pos(u64::MAX);
+        assert_eq!(buffer.available_frames(0), 0);
+        assert_eq!(buffer.available_frames(2), 0);
+        assert_eq!(buffer.available_frames(u64::MAX), 0);
+        assert_eq!(buffer.write(&[3.0]), (1, None));
+        let mut output = [99.0; 4];
+        assert_eq!(buffer.read(u64::MAX, &mut output), 0);
+        assert_eq!(buffer.read(2, &mut output), 1);
+        assert_eq!(output[0], 3.0);
     }
 
     #[test]

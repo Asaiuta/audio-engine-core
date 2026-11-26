@@ -2075,7 +2075,7 @@ impl PlaybackPipeline {
 // COMPAT: `RingBuffer` moved to the dedicated `pipeline::ring_buffer`
 // submodule; the public path and behavior are unchanged.
 mod ring_buffer;
-pub use ring_buffer::RingBuffer;
+pub use ring_buffer::{RingBuffer, RingBufferError};
 
 #[cfg(test)]
 mod playback_facade_tests {

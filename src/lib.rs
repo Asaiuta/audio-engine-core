@@ -135,7 +135,8 @@ pub use pipeline::{
     CallbackSpec, DynamicLoudnessTelemetry, PlaybackBuilder, PlaybackConfig, PlaybackController,
     PlaybackCrossfeedConfig, PlaybackDynamicLoudnessConfig, PlaybackLifecycleState,
     PlaybackLifecycleStatus, PlaybackNoiseShapingConfig, PlaybackParameters, PlaybackPipeline,
-    PlaybackSaturationConfig, PlaybackTiming, RingBuffer, FIR_EQ_DEFAULT_TAPS, MAX_STOP_FADE_MS,
+    PlaybackSaturationConfig, PlaybackTiming, RingBuffer, RingBufferError, FIR_EQ_DEFAULT_TAPS,
+    MAX_STOP_FADE_MS,
 };
 pub use processor::{
     callback_stage_names, callback_stage_order_csv, canonical_output_stage_descriptors,
@@ -157,8 +158,8 @@ pub use processor::{
 #[cfg(feature = "stretch")]
 pub use processor::{StretchCycle, StretchError, StretchProcessor};
 
-#[cfg(feature = "loudness-db")]
 /// Loudness-database persistence types (requires the `loudness-db` feature).
+#[cfg(feature = "loudness-db")]
 pub use loudness_db::{
     DatabaseStats, LoudnessDatabase, LoudnessDatabaseError, LoudnessSourceIdentity, TrackLoudness,
     CURRENT_SCAN_VERSION,

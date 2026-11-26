@@ -1218,6 +1218,26 @@ impl core::marker::Unpin for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::marker::UnsafeUnpin for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::pipeline::PlaybackLifecycleState
+pub enum audio_engine_core::pipeline::RingBufferError
+pub audio_engine_core::pipeline::RingBufferError::Allocation(alloc::collections::TryReserveError)
+pub audio_engine_core::pipeline::RingBufferError::CapacityOverflow
+pub audio_engine_core::pipeline::RingBufferError::ZeroCapacity
+pub audio_engine_core::pipeline::RingBufferError::ZeroChannels
+impl core::convert::From<alloc::collections::TryReserveError> for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::from(alloc::collections::TryReserveError) -> Self
+impl core::error::Error for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for audio_engine_core::RingBufferError
+impl core::marker::Send for audio_engine_core::RingBufferError
+impl core::marker::Sync for audio_engine_core::RingBufferError
+impl core::marker::Unpin for audio_engine_core::RingBufferError
+impl core::marker::UnsafeUnpin for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RingBufferError
 pub struct audio_engine_core::pipeline::CallbackSpec
 impl audio_engine_core::pipeline::CallbackSpec
 pub const fn audio_engine_core::pipeline::CallbackSpec::channels(self) -> usize
@@ -1548,6 +1568,7 @@ pub fn audio_engine_core::RingBuffer::new(usize, usize) -> Self
 pub fn audio_engine_core::RingBuffer::overflow_count(&self) -> u64
 pub fn audio_engine_core::RingBuffer::read(&self, u64, &mut [f64]) -> usize
 pub fn audio_engine_core::RingBuffer::total_written(&self) -> u64
+pub fn audio_engine_core::RingBuffer::try_new(usize, usize) -> core::result::Result<Self, audio_engine_core::RingBufferError>
 pub fn audio_engine_core::RingBuffer::write(&mut self, &[f64]) -> (usize, core::option::Option<u64>)
 impl core::marker::Freeze for audio_engine_core::RingBuffer
 impl core::marker::Send for audio_engine_core::RingBuffer
@@ -2477,27 +2498,6 @@ pub const audio_engine_core::processor::lockfree_params::SATURATION_THRESHOLD_MA
 pub const audio_engine_core::processor::lockfree_params::SATURATION_THRESHOLD_MIN: f64
 pub const audio_engine_core::processor::lockfree_params::VOLUME_MAX: f64
 pub const audio_engine_core::processor::lockfree_params::VOLUME_MIN: f64
-pub mod audio_engine_core::processor::traits
-pub enum audio_engine_core::processor::traits::FrameRounding
-pub audio_engine_core::processor::traits::FrameRounding::Ceil
-pub audio_engine_core::processor::traits::FrameRounding::Floor
-pub audio_engine_core::processor::traits::FrameRounding::Nearest
-impl core::clone::Clone for audio_engine_core::processor::traits::FrameRounding
-pub fn audio_engine_core::processor::traits::FrameRounding::clone(&self) -> audio_engine_core::processor::traits::FrameRounding
-impl core::cmp::Eq for audio_engine_core::processor::traits::FrameRounding
-impl core::cmp::PartialEq for audio_engine_core::processor::traits::FrameRounding
-pub fn audio_engine_core::processor::traits::FrameRounding::eq(&self, &audio_engine_core::processor::traits::FrameRounding) -> bool
-impl core::fmt::Debug for audio_engine_core::processor::traits::FrameRounding
-pub fn audio_engine_core::processor::traits::FrameRounding::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::StructuralPartialEq for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::Freeze for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::Send for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::Sync for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::Unpin for audio_engine_core::processor::traits::FrameRounding
-impl core::marker::UnsafeUnpin for audio_engine_core::processor::traits::FrameRounding
-impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::traits::FrameRounding
-impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::traits::FrameRounding
 pub mod audio_engine_core::processor::stretch
 #[non_exhaustive] pub enum audio_engine_core::processor::stretch::StretchError
 pub audio_engine_core::processor::stretch::StretchError::Backend
@@ -2576,6 +2576,27 @@ impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchProce
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchProcessor
 impl !core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
 impl !core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
+pub mod audio_engine_core::processor::traits
+pub enum audio_engine_core::processor::traits::FrameRounding
+pub audio_engine_core::processor::traits::FrameRounding::Ceil
+pub audio_engine_core::processor::traits::FrameRounding::Floor
+pub audio_engine_core::processor::traits::FrameRounding::Nearest
+impl core::clone::Clone for audio_engine_core::processor::traits::FrameRounding
+pub fn audio_engine_core::processor::traits::FrameRounding::clone(&self) -> audio_engine_core::processor::traits::FrameRounding
+impl core::cmp::Eq for audio_engine_core::processor::traits::FrameRounding
+impl core::cmp::PartialEq for audio_engine_core::processor::traits::FrameRounding
+pub fn audio_engine_core::processor::traits::FrameRounding::eq(&self, &audio_engine_core::processor::traits::FrameRounding) -> bool
+impl core::fmt::Debug for audio_engine_core::processor::traits::FrameRounding
+pub fn audio_engine_core::processor::traits::FrameRounding::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::StructuralPartialEq for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::Freeze for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::Send for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::Sync for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::Unpin for audio_engine_core::processor::traits::FrameRounding
+impl core::marker::UnsafeUnpin for audio_engine_core::processor::traits::FrameRounding
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::traits::FrameRounding
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::traits::FrameRounding
 pub enum audio_engine_core::processor::traits::ProcessBufferMode
 pub audio_engine_core::processor::traits::ProcessBufferMode::InPlace
 pub audio_engine_core::processor::traits::ProcessBufferMode::OutOfPlace
@@ -3523,27 +3544,6 @@ impl core::marker::Unpin for audio_engine_core::processor::lockfree_params::Satu
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::lockfree_params::SaturationTypeValue
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::lockfree_params::SaturationTypeValue
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::lockfree_params::SaturationTypeValue
-pub enum audio_engine_core::processor::TailSpec
-pub audio_engine_core::processor::TailSpec::Finite(audio_engine_core::processor::traits::FrameDuration)
-pub audio_engine_core::processor::TailSpec::Infinite
-pub audio_engine_core::processor::TailSpec::None
-pub audio_engine_core::processor::TailSpec::Unknown
-impl audio_engine_core::processor::traits::TailSpec
-pub fn audio_engine_core::processor::traits::TailSpec::finite(usize, u32) -> core::result::Result<Self, audio_engine_core::processor::traits::TimingError>
-pub const fn audio_engine_core::processor::traits::TailSpec::finite_duration(self) -> core::option::Option<audio_engine_core::processor::traits::FrameDuration>
-impl core::clone::Clone for audio_engine_core::processor::traits::TailSpec
-pub fn audio_engine_core::processor::traits::TailSpec::clone(&self) -> audio_engine_core::processor::traits::TailSpec
-impl core::cmp::Eq for audio_engine_core::processor::traits::TailSpec
-impl core::cmp::PartialEq for audio_engine_core::processor::traits::TailSpec
-pub fn audio_engine_core::processor::traits::TailSpec::eq(&self, &audio_engine_core::processor::traits::TailSpec) -> bool
-impl core::fmt::Debug for audio_engine_core::processor::traits::TailSpec
-pub fn audio_engine_core::processor::traits::TailSpec::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for audio_engine_core::processor::traits::TailSpec
-impl core::marker::StructuralPartialEq for audio_engine_core::processor::traits::TailSpec
-impl core::marker::Freeze for audio_engine_core::processor::traits::TailSpec
-impl core::marker::Send for audio_engine_core::processor::traits::TailSpec
-impl core::marker::Sync for audio_engine_core::processor::traits::TailSpec
-impl core::marker::Unpin for audio_engine_core::processor::traits::TailSpec
 #[non_exhaustive] pub enum audio_engine_core::processor::StretchError
 pub audio_engine_core::processor::StretchError::Backend
 pub audio_engine_core::processor::StretchError::Backend::message: alloc::string::String
@@ -3580,6 +3580,27 @@ impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchError
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchError
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchError
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchError
+pub enum audio_engine_core::processor::TailSpec
+pub audio_engine_core::processor::TailSpec::Finite(audio_engine_core::processor::traits::FrameDuration)
+pub audio_engine_core::processor::TailSpec::Infinite
+pub audio_engine_core::processor::TailSpec::None
+pub audio_engine_core::processor::TailSpec::Unknown
+impl audio_engine_core::processor::traits::TailSpec
+pub fn audio_engine_core::processor::traits::TailSpec::finite(usize, u32) -> core::result::Result<Self, audio_engine_core::processor::traits::TimingError>
+pub const fn audio_engine_core::processor::traits::TailSpec::finite_duration(self) -> core::option::Option<audio_engine_core::processor::traits::FrameDuration>
+impl core::clone::Clone for audio_engine_core::processor::traits::TailSpec
+pub fn audio_engine_core::processor::traits::TailSpec::clone(&self) -> audio_engine_core::processor::traits::TailSpec
+impl core::cmp::Eq for audio_engine_core::processor::traits::TailSpec
+impl core::cmp::PartialEq for audio_engine_core::processor::traits::TailSpec
+pub fn audio_engine_core::processor::traits::TailSpec::eq(&self, &audio_engine_core::processor::traits::TailSpec) -> bool
+impl core::fmt::Debug for audio_engine_core::processor::traits::TailSpec
+pub fn audio_engine_core::processor::traits::TailSpec::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for audio_engine_core::processor::traits::TailSpec
+impl core::marker::StructuralPartialEq for audio_engine_core::processor::traits::TailSpec
+impl core::marker::Freeze for audio_engine_core::processor::traits::TailSpec
+impl core::marker::Send for audio_engine_core::processor::traits::TailSpec
+impl core::marker::Sync for audio_engine_core::processor::traits::TailSpec
+impl core::marker::Unpin for audio_engine_core::processor::traits::TailSpec
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::traits::TailSpec
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::traits::TailSpec
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::traits::TailSpec
@@ -4837,27 +4858,6 @@ impl core::marker::Unpin for audio_engine_core::StreamingResampler
 impl core::marker::UnsafeUnpin for audio_engine_core::StreamingResampler
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::StreamingResampler
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::StreamingResampler
-pub struct audio_engine_core::processor::UnknownTailPolicy
-pub audio_engine_core::processor::UnknownTailPolicy::energy_threshold_dbfs: f64
-pub audio_engine_core::processor::UnknownTailPolicy::max_tail_ms: u32
-pub audio_engine_core::processor::UnknownTailPolicy::silence_hold_ms: u32
-impl core::clone::Clone for audio_engine_core::UnknownTailPolicy
-pub fn audio_engine_core::UnknownTailPolicy::clone(&self) -> audio_engine_core::UnknownTailPolicy
-impl core::cmp::PartialEq for audio_engine_core::UnknownTailPolicy
-pub fn audio_engine_core::UnknownTailPolicy::eq(&self, &audio_engine_core::UnknownTailPolicy) -> bool
-impl core::default::Default for audio_engine_core::UnknownTailPolicy
-pub fn audio_engine_core::UnknownTailPolicy::default() -> Self
-impl core::fmt::Debug for audio_engine_core::UnknownTailPolicy
-pub fn audio_engine_core::UnknownTailPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for audio_engine_core::UnknownTailPolicy
-impl core::marker::StructuralPartialEq for audio_engine_core::UnknownTailPolicy
-impl core::marker::Freeze for audio_engine_core::UnknownTailPolicy
-impl core::marker::Send for audio_engine_core::UnknownTailPolicy
-impl core::marker::Sync for audio_engine_core::UnknownTailPolicy
-impl core::marker::Unpin for audio_engine_core::UnknownTailPolicy
-impl core::marker::UnsafeUnpin for audio_engine_core::UnknownTailPolicy
-impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::UnknownTailPolicy
-impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::UnknownTailPolicy
 pub struct audio_engine_core::processor::StretchCycle
 pub audio_engine_core::processor::StretchCycle::frames: usize
 pub audio_engine_core::processor::StretchCycle::max_step_ns: u64
@@ -4899,6 +4899,27 @@ impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchProce
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchProcessor
 impl !core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
 impl !core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
+pub struct audio_engine_core::processor::UnknownTailPolicy
+pub audio_engine_core::processor::UnknownTailPolicy::energy_threshold_dbfs: f64
+pub audio_engine_core::processor::UnknownTailPolicy::max_tail_ms: u32
+pub audio_engine_core::processor::UnknownTailPolicy::silence_hold_ms: u32
+impl core::clone::Clone for audio_engine_core::UnknownTailPolicy
+pub fn audio_engine_core::UnknownTailPolicy::clone(&self) -> audio_engine_core::UnknownTailPolicy
+impl core::cmp::PartialEq for audio_engine_core::UnknownTailPolicy
+pub fn audio_engine_core::UnknownTailPolicy::eq(&self, &audio_engine_core::UnknownTailPolicy) -> bool
+impl core::default::Default for audio_engine_core::UnknownTailPolicy
+pub fn audio_engine_core::UnknownTailPolicy::default() -> Self
+impl core::fmt::Debug for audio_engine_core::UnknownTailPolicy
+pub fn audio_engine_core::UnknownTailPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for audio_engine_core::UnknownTailPolicy
+impl core::marker::StructuralPartialEq for audio_engine_core::UnknownTailPolicy
+impl core::marker::Freeze for audio_engine_core::UnknownTailPolicy
+impl core::marker::Send for audio_engine_core::UnknownTailPolicy
+impl core::marker::Sync for audio_engine_core::UnknownTailPolicy
+impl core::marker::Unpin for audio_engine_core::UnknownTailPolicy
+impl core::marker::UnsafeUnpin for audio_engine_core::UnknownTailPolicy
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::UnknownTailPolicy
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::UnknownTailPolicy
 pub struct audio_engine_core::processor::VolumeParamsSnapshot
 pub audio_engine_core::processor::VolumeParamsSnapshot::muted: bool
 pub audio_engine_core::processor::VolumeParamsSnapshot::volume: f64
@@ -5606,6 +5627,26 @@ impl core::marker::Unpin for audio_engine_core::RenderTimeline
 impl core::marker::UnsafeUnpin for audio_engine_core::RenderTimeline
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RenderTimeline
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RenderTimeline
+pub enum audio_engine_core::RingBufferError
+pub audio_engine_core::RingBufferError::Allocation(alloc::collections::TryReserveError)
+pub audio_engine_core::RingBufferError::CapacityOverflow
+pub audio_engine_core::RingBufferError::ZeroCapacity
+pub audio_engine_core::RingBufferError::ZeroChannels
+impl core::convert::From<alloc::collections::TryReserveError> for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::from(alloc::collections::TryReserveError) -> Self
+impl core::error::Error for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for audio_engine_core::RingBufferError
+impl core::marker::Send for audio_engine_core::RingBufferError
+impl core::marker::Sync for audio_engine_core::RingBufferError
+impl core::marker::Unpin for audio_engine_core::RingBufferError
+impl core::marker::UnsafeUnpin for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RingBufferError
 pub enum audio_engine_core::SaturationEventKind
 pub audio_engine_core::SaturationEventKind::EffectEnabled(bool)
 pub audio_engine_core::SaturationEventKind::Quality(audio_engine_core::processor::lockfree_params::SaturationQualityValue)
@@ -5625,6 +5666,42 @@ impl core::marker::Unpin for audio_engine_core::processor::adapters::SaturationE
 impl core::marker::UnsafeUnpin for audio_engine_core::processor::adapters::SaturationEventKind
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::adapters::SaturationEventKind
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::adapters::SaturationEventKind
+#[non_exhaustive] pub enum audio_engine_core::StretchError
+pub audio_engine_core::StretchError::Backend
+pub audio_engine_core::StretchError::Backend::message: alloc::string::String
+pub audio_engine_core::StretchError::Backend::operation: &'static str
+pub audio_engine_core::StretchError::CapacityOverflow
+pub audio_engine_core::StretchError::CapacityOverflow::buffer: &'static str
+pub audio_engine_core::StretchError::InvalidInputLength
+pub audio_engine_core::StretchError::InvalidInputLength::actual_samples: usize
+pub audio_engine_core::StretchError::InvalidInputLength::expected_samples: usize
+pub audio_engine_core::StretchError::InvalidOutputLength
+pub audio_engine_core::StretchError::InvalidOutputLength::actual_samples: usize
+pub audio_engine_core::StretchError::InvalidOutputLength::expected_samples: usize
+pub audio_engine_core::StretchError::InvalidOutputRange
+pub audio_engine_core::StretchError::InvalidOutputRange::end_frame: usize
+pub audio_engine_core::StretchError::InvalidOutputRange::start_frame: usize
+pub audio_engine_core::StretchError::InvalidOutputRange::valid_frames: usize
+pub audio_engine_core::StretchError::InvalidPitchRatio
+pub audio_engine_core::StretchError::InvalidSpeedRatio
+pub audio_engine_core::StretchError::UnsupportedChannelCount
+pub audio_engine_core::StretchError::UnsupportedChannelCount::channels: usize
+pub audio_engine_core::StretchError::UnsupportedSampleRate
+pub audio_engine_core::StretchError::UnsupportedSampleRate::sample_rate_hz: u32
+impl core::clone::Clone for audio_engine_core::processor::stretch::StretchError
+pub fn audio_engine_core::processor::stretch::StretchError::clone(&self) -> audio_engine_core::processor::stretch::StretchError
+impl core::error::Error for audio_engine_core::processor::stretch::StretchError
+impl core::fmt::Debug for audio_engine_core::processor::stretch::StretchError
+pub fn audio_engine_core::processor::stretch::StretchError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for audio_engine_core::processor::stretch::StretchError
+pub fn audio_engine_core::processor::stretch::StretchError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchError
+impl core::marker::Send for audio_engine_core::processor::stretch::StretchError
+impl core::marker::Sync for audio_engine_core::processor::stretch::StretchError
+impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchError
+impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchError
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchError
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchError
 pub enum audio_engine_core::TailSpec
 pub audio_engine_core::TailSpec::Finite(audio_engine_core::processor::traits::FrameDuration)
 pub audio_engine_core::TailSpec::Infinite
@@ -5666,42 +5743,6 @@ impl core::fmt::Display for audio_engine_core::processor::traits::TimingError
 pub fn audio_engine_core::processor::traits::TimingError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for audio_engine_core::processor::traits::TimingError
 impl core::marker::StructuralPartialEq for audio_engine_core::processor::traits::TimingError
-#[non_exhaustive] pub enum audio_engine_core::StretchError
-pub audio_engine_core::StretchError::Backend
-pub audio_engine_core::StretchError::Backend::message: alloc::string::String
-pub audio_engine_core::StretchError::Backend::operation: &'static str
-pub audio_engine_core::StretchError::CapacityOverflow
-pub audio_engine_core::StretchError::CapacityOverflow::buffer: &'static str
-pub audio_engine_core::StretchError::InvalidInputLength
-pub audio_engine_core::StretchError::InvalidInputLength::actual_samples: usize
-pub audio_engine_core::StretchError::InvalidInputLength::expected_samples: usize
-pub audio_engine_core::StretchError::InvalidOutputLength
-pub audio_engine_core::StretchError::InvalidOutputLength::actual_samples: usize
-pub audio_engine_core::StretchError::InvalidOutputLength::expected_samples: usize
-pub audio_engine_core::StretchError::InvalidOutputRange
-pub audio_engine_core::StretchError::InvalidOutputRange::end_frame: usize
-pub audio_engine_core::StretchError::InvalidOutputRange::start_frame: usize
-pub audio_engine_core::StretchError::InvalidOutputRange::valid_frames: usize
-pub audio_engine_core::StretchError::InvalidPitchRatio
-pub audio_engine_core::StretchError::InvalidSpeedRatio
-pub audio_engine_core::StretchError::UnsupportedChannelCount
-pub audio_engine_core::StretchError::UnsupportedChannelCount::channels: usize
-pub audio_engine_core::StretchError::UnsupportedSampleRate
-pub audio_engine_core::StretchError::UnsupportedSampleRate::sample_rate_hz: u32
-impl core::clone::Clone for audio_engine_core::processor::stretch::StretchError
-pub fn audio_engine_core::processor::stretch::StretchError::clone(&self) -> audio_engine_core::processor::stretch::StretchError
-impl core::error::Error for audio_engine_core::processor::stretch::StretchError
-impl core::fmt::Debug for audio_engine_core::processor::stretch::StretchError
-pub fn audio_engine_core::processor::stretch::StretchError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for audio_engine_core::processor::stretch::StretchError
-pub fn audio_engine_core::processor::stretch::StretchError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchError
-impl core::marker::Send for audio_engine_core::processor::stretch::StretchError
-impl core::marker::Sync for audio_engine_core::processor::stretch::StretchError
-impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchError
-impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchError
-impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchError
-impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchError
 impl core::marker::Freeze for audio_engine_core::processor::traits::TimingError
 impl core::marker::Send for audio_engine_core::processor::traits::TimingError
 impl core::marker::Sync for audio_engine_core::processor::traits::TimingError
@@ -6717,6 +6758,7 @@ pub fn audio_engine_core::RingBuffer::new(usize, usize) -> Self
 pub fn audio_engine_core::RingBuffer::overflow_count(&self) -> u64
 pub fn audio_engine_core::RingBuffer::read(&self, u64, &mut [f64]) -> usize
 pub fn audio_engine_core::RingBuffer::total_written(&self) -> u64
+pub fn audio_engine_core::RingBuffer::try_new(usize, usize) -> core::result::Result<Self, audio_engine_core::RingBufferError>
 pub fn audio_engine_core::RingBuffer::write(&mut self, &[f64]) -> (usize, core::option::Option<u64>)
 impl core::marker::Freeze for audio_engine_core::RingBuffer
 impl core::marker::Send for audio_engine_core::RingBuffer
@@ -6793,6 +6835,47 @@ impl core::marker::Unpin for audio_engine_core::StreamingResampler
 impl core::marker::UnsafeUnpin for audio_engine_core::StreamingResampler
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::StreamingResampler
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::StreamingResampler
+pub struct audio_engine_core::StretchCycle
+pub audio_engine_core::StretchCycle::frames: usize
+pub audio_engine_core::StretchCycle::max_step_ns: u64
+impl core::clone::Clone for audio_engine_core::processor::stretch::StretchCycle
+pub fn audio_engine_core::processor::stretch::StretchCycle::clone(&self) -> audio_engine_core::processor::stretch::StretchCycle
+impl core::cmp::Eq for audio_engine_core::processor::stretch::StretchCycle
+impl core::cmp::PartialEq for audio_engine_core::processor::stretch::StretchCycle
+pub fn audio_engine_core::processor::stretch::StretchCycle::eq(&self, &audio_engine_core::processor::stretch::StretchCycle) -> bool
+impl core::fmt::Debug for audio_engine_core::processor::stretch::StretchCycle
+pub fn audio_engine_core::processor::stretch::StretchCycle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::StructuralPartialEq for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::Send for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::Sync for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchCycle
+impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchCycle
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchCycle
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchCycle
+pub struct audio_engine_core::StretchProcessor
+impl audio_engine_core::processor::stretch::StretchProcessor
+pub fn audio_engine_core::processor::stretch::StretchProcessor::achieved_speed(&self) -> f64
+pub fn audio_engine_core::processor::stretch::StretchProcessor::adapter_bytes(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::copy_output_frames(&self, usize, usize, &mut [f64]) -> core::result::Result<(), audio_engine_core::processor::stretch::StretchError>
+pub fn audio_engine_core::processor::stretch::StretchProcessor::demand(&self) -> core::result::Result<usize, audio_engine_core::processor::stretch::StretchError>
+pub fn audio_engine_core::processor::stretch::StretchProcessor::initial_unused_frames(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::input_capacity_frames(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::kernel_buffer_bytes(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::new(u32, usize) -> core::result::Result<Self, audio_engine_core::processor::stretch::StretchError>
+pub fn audio_engine_core::processor::stretch::StretchProcessor::output_capacity_frames(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::prefill(&mut self, &[f64]) -> core::result::Result<audio_engine_core::processor::stretch::StretchCycle, audio_engine_core::processor::stretch::StretchError>
+pub fn audio_engine_core::processor::stretch::StretchProcessor::prefill_frames(&self) -> usize
+pub fn audio_engine_core::processor::stretch::StretchProcessor::process(&mut self, &[f64]) -> core::result::Result<audio_engine_core::processor::stretch::StretchCycle, audio_engine_core::processor::stretch::StretchError>
+pub fn audio_engine_core::processor::stretch::StretchProcessor::set_ratio(&mut self, f32, f32) -> core::result::Result<(f32, f32), audio_engine_core::processor::stretch::StretchError>
+impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchProcessor
+impl core::marker::Send for audio_engine_core::processor::stretch::StretchProcessor
+impl core::marker::Sync for audio_engine_core::processor::stretch::StretchProcessor
+impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchProcessor
+impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchProcessor
+impl !core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
+impl !core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
 pub struct audio_engine_core::TrackLoudness
 pub audio_engine_core::TrackLoudness::album_gain_db: core::option::Option<f64>
 pub audio_engine_core::TrackLoudness::file_mtime: core::option::Option<i64>
@@ -6835,47 +6918,6 @@ impl core::marker::Copy for audio_engine_core::UnknownTailPolicy
 impl core::marker::StructuralPartialEq for audio_engine_core::UnknownTailPolicy
 impl core::marker::Freeze for audio_engine_core::UnknownTailPolicy
 impl core::marker::Send for audio_engine_core::UnknownTailPolicy
-pub struct audio_engine_core::StretchCycle
-pub audio_engine_core::StretchCycle::frames: usize
-pub audio_engine_core::StretchCycle::max_step_ns: u64
-impl core::clone::Clone for audio_engine_core::processor::stretch::StretchCycle
-pub fn audio_engine_core::processor::stretch::StretchCycle::clone(&self) -> audio_engine_core::processor::stretch::StretchCycle
-impl core::cmp::Eq for audio_engine_core::processor::stretch::StretchCycle
-impl core::cmp::PartialEq for audio_engine_core::processor::stretch::StretchCycle
-pub fn audio_engine_core::processor::stretch::StretchCycle::eq(&self, &audio_engine_core::processor::stretch::StretchCycle) -> bool
-impl core::fmt::Debug for audio_engine_core::processor::stretch::StretchCycle
-pub fn audio_engine_core::processor::stretch::StretchCycle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::StructuralPartialEq for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::Send for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::Sync for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchCycle
-impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchCycle
-impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchCycle
-impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchCycle
-pub struct audio_engine_core::StretchProcessor
-impl audio_engine_core::processor::stretch::StretchProcessor
-pub fn audio_engine_core::processor::stretch::StretchProcessor::achieved_speed(&self) -> f64
-pub fn audio_engine_core::processor::stretch::StretchProcessor::adapter_bytes(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::copy_output_frames(&self, usize, usize, &mut [f64]) -> core::result::Result<(), audio_engine_core::processor::stretch::StretchError>
-pub fn audio_engine_core::processor::stretch::StretchProcessor::demand(&self) -> core::result::Result<usize, audio_engine_core::processor::stretch::StretchError>
-pub fn audio_engine_core::processor::stretch::StretchProcessor::initial_unused_frames(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::input_capacity_frames(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::kernel_buffer_bytes(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::new(u32, usize) -> core::result::Result<Self, audio_engine_core::processor::stretch::StretchError>
-pub fn audio_engine_core::processor::stretch::StretchProcessor::output_capacity_frames(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::prefill(&mut self, &[f64]) -> core::result::Result<audio_engine_core::processor::stretch::StretchCycle, audio_engine_core::processor::stretch::StretchError>
-pub fn audio_engine_core::processor::stretch::StretchProcessor::prefill_frames(&self) -> usize
-pub fn audio_engine_core::processor::stretch::StretchProcessor::process(&mut self, &[f64]) -> core::result::Result<audio_engine_core::processor::stretch::StretchCycle, audio_engine_core::processor::stretch::StretchError>
-pub fn audio_engine_core::processor::stretch::StretchProcessor::set_ratio(&mut self, f32, f32) -> core::result::Result<(f32, f32), audio_engine_core::processor::stretch::StretchError>
-impl core::marker::Freeze for audio_engine_core::processor::stretch::StretchProcessor
-impl core::marker::Send for audio_engine_core::processor::stretch::StretchProcessor
-impl core::marker::Sync for audio_engine_core::processor::stretch::StretchProcessor
-impl core::marker::Unpin for audio_engine_core::processor::stretch::StretchProcessor
-impl core::marker::UnsafeUnpin for audio_engine_core::processor::stretch::StretchProcessor
-impl !core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
-impl !core::panic::unwind_safe::UnwindSafe for audio_engine_core::processor::stretch::StretchProcessor
 impl core::marker::Sync for audio_engine_core::UnknownTailPolicy
 impl core::marker::Unpin for audio_engine_core::UnknownTailPolicy
 impl core::marker::UnsafeUnpin for audio_engine_core::UnknownTailPolicy

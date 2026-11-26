@@ -1218,6 +1218,26 @@ impl core::marker::Unpin for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::marker::UnsafeUnpin for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::pipeline::PlaybackLifecycleState
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::pipeline::PlaybackLifecycleState
+pub enum audio_engine_core::pipeline::RingBufferError
+pub audio_engine_core::pipeline::RingBufferError::Allocation(alloc::collections::TryReserveError)
+pub audio_engine_core::pipeline::RingBufferError::CapacityOverflow
+pub audio_engine_core::pipeline::RingBufferError::ZeroCapacity
+pub audio_engine_core::pipeline::RingBufferError::ZeroChannels
+impl core::convert::From<alloc::collections::TryReserveError> for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::from(alloc::collections::TryReserveError) -> Self
+impl core::error::Error for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for audio_engine_core::RingBufferError
+impl core::marker::Send for audio_engine_core::RingBufferError
+impl core::marker::Sync for audio_engine_core::RingBufferError
+impl core::marker::Unpin for audio_engine_core::RingBufferError
+impl core::marker::UnsafeUnpin for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RingBufferError
 pub struct audio_engine_core::pipeline::CallbackSpec
 impl audio_engine_core::pipeline::CallbackSpec
 pub const fn audio_engine_core::pipeline::CallbackSpec::channels(self) -> usize
@@ -1548,6 +1568,7 @@ pub fn audio_engine_core::RingBuffer::new(usize, usize) -> Self
 pub fn audio_engine_core::RingBuffer::overflow_count(&self) -> u64
 pub fn audio_engine_core::RingBuffer::read(&self, u64, &mut [f64]) -> usize
 pub fn audio_engine_core::RingBuffer::total_written(&self) -> u64
+pub fn audio_engine_core::RingBuffer::try_new(usize, usize) -> core::result::Result<Self, audio_engine_core::RingBufferError>
 pub fn audio_engine_core::RingBuffer::write(&mut self, &[f64]) -> (usize, core::option::Option<u64>)
 impl core::marker::Freeze for audio_engine_core::RingBuffer
 impl core::marker::Send for audio_engine_core::RingBuffer
@@ -5451,6 +5472,26 @@ impl core::marker::Unpin for audio_engine_core::RenderTimeline
 impl core::marker::UnsafeUnpin for audio_engine_core::RenderTimeline
 impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RenderTimeline
 impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RenderTimeline
+pub enum audio_engine_core::RingBufferError
+pub audio_engine_core::RingBufferError::Allocation(alloc::collections::TryReserveError)
+pub audio_engine_core::RingBufferError::CapacityOverflow
+pub audio_engine_core::RingBufferError::ZeroCapacity
+pub audio_engine_core::RingBufferError::ZeroChannels
+impl core::convert::From<alloc::collections::TryReserveError> for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::from(alloc::collections::TryReserveError) -> Self
+impl core::error::Error for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for audio_engine_core::RingBufferError
+pub fn audio_engine_core::RingBufferError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for audio_engine_core::RingBufferError
+impl core::marker::Send for audio_engine_core::RingBufferError
+impl core::marker::Sync for audio_engine_core::RingBufferError
+impl core::marker::Unpin for audio_engine_core::RingBufferError
+impl core::marker::UnsafeUnpin for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::RefUnwindSafe for audio_engine_core::RingBufferError
+impl core::panic::unwind_safe::UnwindSafe for audio_engine_core::RingBufferError
 pub enum audio_engine_core::SaturationEventKind
 pub audio_engine_core::SaturationEventKind::EffectEnabled(bool)
 pub audio_engine_core::SaturationEventKind::Quality(audio_engine_core::processor::lockfree_params::SaturationQualityValue)
@@ -6526,6 +6567,7 @@ pub fn audio_engine_core::RingBuffer::new(usize, usize) -> Self
 pub fn audio_engine_core::RingBuffer::overflow_count(&self) -> u64
 pub fn audio_engine_core::RingBuffer::read(&self, u64, &mut [f64]) -> usize
 pub fn audio_engine_core::RingBuffer::total_written(&self) -> u64
+pub fn audio_engine_core::RingBuffer::try_new(usize, usize) -> core::result::Result<Self, audio_engine_core::RingBufferError>
 pub fn audio_engine_core::RingBuffer::write(&mut self, &[f64]) -> (usize, core::option::Option<u64>)
 impl core::marker::Freeze for audio_engine_core::RingBuffer
 impl core::marker::Send for audio_engine_core::RingBuffer
