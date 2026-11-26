@@ -65,13 +65,32 @@ impl NetworkError {
     }
 
     pub(super) fn from_io(e: std::io::Error) -> Self {
-        match classify_io_error_kind(e.kind()) {
-            Some(classified) => classified,
-            // HTTP body I/O errors can wrap dependency errors whose rendered
-            // text is not a stable or secret-free contract. Keep the
-            // structured kind without reflecting the dependency message.
-            None => NetworkError::Other(format!("I/O error ({:?})", e.kind())),
+        if let Some(classified) = classify_io_error_kind(e.kind()) {
+            return classified;
         }
+
+        let fallback_kind = e.kind();
+        let mut source = e
+            .get_ref()
+            .map(|inner| inner as &(dyn std::error::Error + 'static));
+        while let Some(inner) = source {
+            if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+                if let Some(classified) = classify_io_error_kind(io.kind()) {
+                    return classified;
+                }
+            }
+            if let Some(request_error) = inner.downcast_ref::<reqwest::Error>() {
+                if request_error.is_timeout() {
+                    return NetworkError::HttpTimeout;
+                }
+            }
+            source = inner.source();
+        }
+
+        // HTTP body I/O errors can wrap dependency errors whose rendered text
+        // is not a stable or secret-free contract. Keep the structured kind
+        // without reflecting the dependency message.
+        NetworkError::Other(format!("I/O error ({fallback_kind:?})"))
     }
 }
 
@@ -273,10 +292,36 @@ pub(super) fn with_network_retry<T, F>(operation_name: &str, mut op: F) -> Resul
 where
     F: FnMut() -> Result<T, NetworkError>,
 {
+    with_retry(operation_name, &mut op, NetworkError::is_retriable)
+}
+
+#[cfg(feature = "http")]
+pub(super) fn with_network_retry_classified<T, E, F, C>(
+    operation_name: &str,
+    mut op: F,
+    is_retriable: C,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Result<T, E>,
+    C: Fn(&E) -> bool,
+{
+    with_retry(operation_name, &mut op, is_retriable)
+}
+
+#[cfg(feature = "http")]
+// `attempt` indexes NETWORK_BACKOFF_DELAYS, a different array than the loop range.
+#[allow(clippy::needless_range_loop)]
+fn with_retry<T, E, F, C>(operation_name: &str, op: &mut F, is_retriable: C) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Result<T, E>,
+    C: Fn(&E) -> bool,
+{
     for attempt in 0..NETWORK_MAX_ATTEMPTS {
         match op() {
             Ok(value) => return Ok(value),
-            Err(e) if e.is_retriable() && attempt < NETWORK_BACKOFF_DELAYS.len() => {
+            Err(e) if is_retriable(&e) && attempt < NETWORK_BACKOFF_DELAYS.len() => {
                 let delay = NETWORK_BACKOFF_DELAYS[attempt];
                 log::warn!(
                     "{} attempt {} failed ({}), retrying in {:?}",

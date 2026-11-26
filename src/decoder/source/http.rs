@@ -20,7 +20,9 @@ use super::{
     bytes_to_mib, configured_decode_memory_limit, DecodeCancelToken, DecoderError, HttpCredentials,
     HttpMediaLocation, BYTES_PER_MIB,
 };
-use crate::decoder::error::{network_error_to_decoder_error, with_network_retry, NetworkError};
+use crate::decoder::error::{
+    network_error_to_decoder_error, with_network_retry, with_network_retry_classified, NetworkError,
+};
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_RANGE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -89,12 +91,23 @@ fn is_disallowed_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_disallowed_ipv4(address),
         IpAddr::V6(address) => {
+            let segments = address.segments();
+            let nat64_well_known = segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+            let nat64_local_use = segments[..3] == [0x0064, 0xff9b, 0x0001];
+            let teredo = segments[0] == 0x2001 && segments[1] == 0;
+            let site_local = segments[0] & 0xffc0 == 0xfec0;
+
             address.is_loopback()
                 || address.is_unspecified()
                 || address.is_unique_local()
                 || address.is_unicast_link_local()
                 || address.is_multicast()
-                || address.segments()[0] == 0x2001 && address.segments()[1] == 0x0db8
+                || segments[0] == 0x2001 && segments[1] == 0x0db8
+                || nat64_well_known
+                || nat64_local_use
+                || segments[0] == 0x2002
+                || teredo
+                || site_local
                 || address.to_ipv4().is_some_and(is_disallowed_ipv4)
         }
     }
@@ -217,6 +230,46 @@ fn response_status_error(response: &Response) -> Option<NetworkError> {
     (!status.is_success()).then_some(NetworkError::HttpStatus(status.as_u16()))
 }
 
+#[derive(Debug)]
+enum FullDownloadError {
+    Network(NetworkError),
+    Decoder(DecoderError),
+}
+
+impl FullDownloadError {
+    fn is_retriable(&self) -> bool {
+        matches!(self, Self::Network(error) if error.is_retriable())
+    }
+
+    fn into_decoder_error(self) -> DecoderError {
+        match self {
+            Self::Network(error) => network_error_to_decoder_error(error),
+            Self::Decoder(error) => error,
+        }
+    }
+}
+
+impl fmt::Display for FullDownloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Network(error) => fmt::Display::fmt(error, formatter),
+            Self::Decoder(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl From<NetworkError> for FullDownloadError {
+    fn from(error: NetworkError) -> Self {
+        Self::Network(error)
+    }
+}
+
+impl From<DecoderError> for FullDownloadError {
+    fn from(error: DecoderError) -> Self {
+        Self::Decoder(error)
+    }
+}
+
 fn download_full_source(
     url: &Url,
     credentials: Option<&HttpCredentials>,
@@ -227,25 +280,28 @@ fn download_full_source(
     let client =
         build_client(HTTP_FULL_DOWNLOAD_TIMEOUT).map_err(network_error_to_decoder_error)?;
 
-    let response = with_network_retry("HTTP full-download GET", || {
-        check_cancelled(cancel_token)?;
-        let response = authenticated_get(&client, url, credentials)?
-            .send()
-            .map_err(NetworkError::from)?;
-        if let Some(error) = response_status_error(&response) {
-            return Err(error);
-        }
-        Ok(response)
-    })
-    .map_err(network_error_to_decoder_error)?;
+    let (file, content_type) = with_network_retry_classified(
+        "HTTP full-download",
+        || {
+            check_cancelled(cancel_token)?;
+            let response = authenticated_get(&client, url, credentials)?
+                .send()
+                .map_err(NetworkError::from)?;
+            if let Some(error) = response_status_error(&response) {
+                return Err(FullDownloadError::Network(error));
+            }
+            check_download_length(response.content_length(), max_download_bytes)?;
+            let content_type = header_string(response.headers(), CONTENT_TYPE);
+            check_cancelled(cancel_token)?;
+            // Anonymous files are removed automatically when a failed attempt drops them.
+            let file = tempfile::tempfile().map_err(DecoderError::from)?;
+            let file = copy_download_to_file(response, file, max_download_bytes, cancel_token)?;
+            Ok((file, content_type))
+        },
+        FullDownloadError::is_retriable,
+    )
+    .map_err(FullDownloadError::into_decoder_error)?;
 
-    check_download_length(response.content_length(), max_download_bytes)?;
-    let content_type = header_string(response.headers(), CONTENT_TYPE);
-    check_cancelled(cancel_token).map_err(network_error_to_decoder_error)?;
-    // The anonymous file is removed automatically on close, including failures.
-    // Keep the existing total-download cap independently of the fixed RAM buffer.
-    let file = tempfile::tempfile()?;
-    let file = copy_download_to_file(response, file, max_download_bytes, cancel_token)?;
     Ok((file, content_type))
 }
 
@@ -255,29 +311,26 @@ fn copy_download_to_file(
     mut file: File,
     max_download_bytes: usize,
     cancel_token: Option<&DecodeCancelToken>,
-) -> Result<File, DecoderError> {
+) -> Result<File, FullDownloadError> {
     let mut downloaded = 0_usize;
     let mut chunk = [0_u8; READ_CHUNK_SIZE];
     loop {
-        check_cancelled(cancel_token).map_err(network_error_to_decoder_error)?;
-        let read = stream
-            .read(&mut chunk)
-            .map_err(NetworkError::from_io)
-            .map_err(network_error_to_decoder_error)?;
-        check_cancelled(cancel_token).map_err(network_error_to_decoder_error)?;
+        check_cancelled(cancel_token)?;
+        let read = stream.read(&mut chunk).map_err(NetworkError::from_io)?;
+        check_cancelled(cancel_token)?;
         if read == 0 {
             break;
         }
         if read > max_download_bytes - downloaded {
-            return Err(DecoderError::Network(NetworkError::Other(format!(
+            return Err(FullDownloadError::Network(NetworkError::Other(format!(
                 "Downloaded file exceeds download limit: more than {} MB",
                 bytes_to_mib(max_download_bytes)
             ))));
         }
-        file.write_all(&chunk[..read])?;
+        file.write_all(&chunk[..read]).map_err(DecoderError::from)?;
         downloaded += read;
     }
-    file.rewind()?;
+    file.rewind().map_err(DecoderError::from)?;
     log::debug!("Downloaded {downloaded} bytes into temporary storage");
     Ok(file)
 }
@@ -860,10 +913,8 @@ mod tests {
             Err(error) => error,
         };
 
-        // The 2026-08 review: this was misclassified as the non-retriable
-        // `InvalidRangeResponse`, which both defeated `with_network_retry` on
-        // the most common failure point and wrongly admitted the bounded
-        // full-download fallback for a transient transport fault.
+        // Transport failures keep their structured identity so the caller can
+        // retry them without treating them as a broken Range protocol.
         assert!(
             !matches!(
                 error,
@@ -900,6 +951,11 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
             "2001:db8::1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::808:808",
+            "2002:c000:0201::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
             "fc00::1",
             "fe80::1",
             "ff02::1",
@@ -914,6 +970,12 @@ mod tests {
         assert!(!is_disallowed_ip(
             "2606:4700:4700::1111".parse().expect("public IPv6")
         ));
+        for raw in ["64:ff9b:0:0:0:1::1", "64:ff9b:2::1", "2003::1"] {
+            assert!(
+                !is_disallowed_ip(raw.parse().expect("public IPv6 outside blocked prefix")),
+                "rejected public IPv6 address outside blocked prefix {raw}"
+            );
+        }
     }
 
     #[test]
@@ -1132,6 +1194,53 @@ mod tests {
     }
 
     #[test]
+    fn full_download_retries_after_a_mid_body_transport_failure() {
+        let truncated = TestResponse {
+            status: "200 OK",
+            headers: vec![("Content-Length", "5".to_string())],
+            body: b"ab".to_vec(),
+        };
+        let complete = TestResponse {
+            status: "200 OK",
+            headers: vec![("Content-Length", "4".to_string())],
+            body: b"data".to_vec(),
+        };
+        let (url, requests, server) = serve_sequence(vec![truncated, complete]);
+
+        let (mut file, _) = download_full_source(&url, None, None)
+            .expect("full download should retry from the beginning");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .expect("read completed download");
+
+        assert_eq!(bytes, b"data");
+        assert!(requests.recv().unwrap().starts_with("GET "));
+        assert!(requests.recv().unwrap().starts_with("GET "));
+        server.join().expect("test server completed");
+    }
+
+    #[test]
+    fn full_download_returns_the_transport_error_after_retry_exhaustion() {
+        let truncated = || TestResponse {
+            status: "200 OK",
+            headers: vec![("Content-Length", "5".to_string())],
+            body: b"ab".to_vec(),
+        };
+        let (url, requests, server) = serve_sequence(vec![truncated(), truncated(), truncated()]);
+
+        let result = download_full_source(&url, None, None);
+
+        assert!(matches!(
+            result,
+            Err(DecoderError::Network(NetworkError::ConnectionReset))
+        ));
+        for _ in 0..3 {
+            assert!(requests.recv().unwrap().starts_with("GET "));
+        }
+        server.join().expect("test server completed");
+    }
+
+    #[test]
     fn unknown_length_download_is_seekable_temporary_storage() {
         let response = TestResponse {
             status: "200 OK",
@@ -1232,7 +1341,7 @@ mod tests {
         let result = copy_download_to_file(oversized, file, limit, None);
         assert!(matches!(
             result,
-            Err(DecoderError::Network(NetworkError::Other(_)))
+            Err(FullDownloadError::Network(NetworkError::Other(_)))
         ));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 
@@ -1243,7 +1352,7 @@ mod tests {
         let result = copy_download_to_file(body, file, limit, None);
         assert!(matches!(
             result,
-            Err(DecoderError::Network(NetworkError::ConnectionReset))
+            Err(FullDownloadError::Network(NetworkError::ConnectionReset))
         ));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
@@ -1263,7 +1372,35 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let token = DecodeCancelToken::from_flag(Arc::clone(&flag));
         let result = copy_download_to_file(CancelOnRead(flag), file, 16, Some(&token));
-        assert!(matches!(result, Err(DecoderError::Canceled)));
+        assert!(matches!(
+            result,
+            Err(FullDownloadError::Network(NetworkError::Cancelled))
+        ));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_copy_releases_partial_file_after_transport_failure() {
+        struct FailAfterOneByte(bool);
+        impl Read for FailAfterOneByte {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                self.0 = true;
+                buffer[0] = 0x55;
+                Ok(1)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = tempfile::tempfile_in(directory.path()).unwrap();
+        let result = copy_download_to_file(FailAfterOneByte(false), file, 16, None);
+
+        assert!(matches!(
+            result,
+            Err(FullDownloadError::Network(NetworkError::ConnectionReset))
+        ));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
@@ -1272,7 +1409,10 @@ mod tests {
         let named = tempfile::NamedTempFile::new().unwrap();
         let readonly = File::open(named.path()).unwrap();
         let result = copy_download_to_file(Cursor::new(b"data"), readonly, 4, None);
-        assert!(matches!(result, Err(DecoderError::FileOpen(_))));
+        assert!(matches!(
+            result,
+            Err(FullDownloadError::Decoder(DecoderError::FileOpen(_)))
+        ));
     }
 
     #[test]

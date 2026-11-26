@@ -442,6 +442,12 @@ fn network_error_io_kind_classification_is_structured_and_total() {
         assert!(classified.is_retriable(), "kind {kind:?} must be retriable");
     }
 
+    let wrapped_reset = NetworkError::from_io(std::io::Error::other(std::io::Error::from(
+        ErrorKind::ConnectionReset,
+    )));
+    assert_eq!(wrapped_reset, NetworkError::ConnectionReset);
+    assert!(wrapped_reset.is_retriable());
+
     // Unclassified kinds degrade to the non-retried Other, never to a retry.
     for kind in [
         ErrorKind::NotFound,
