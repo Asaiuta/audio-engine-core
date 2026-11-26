@@ -24,7 +24,7 @@ use thiserror::Error;
 
 /// Current scanner algorithm version
 /// Increment when measurement algorithm changes to trigger rescan
-pub const CURRENT_SCAN_VERSION: i32 = 1;
+pub const CURRENT_SCAN_VERSION: i32 = 2;
 
 const LOUDNESS_DB_SCHEMA_VERSION: i64 = 2;
 const LOCAL_SOURCE_KIND: &str = "local";
@@ -373,11 +373,7 @@ impl TrackLoudness {
         std::fs::metadata(path)
             .ok()
             .map(|m| {
-                let mtime = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64);
+                let mtime = m.modified().ok().and_then(file_modified_unix_nanos);
                 let size = i64::try_from(m.len()).ok();
                 (mtime, size)
             })
@@ -712,6 +708,9 @@ impl LoudnessDatabase {
                 let Some(path) = source.local_path() else {
                     return Ok(true);
                 };
+                let Some((db_mtime, db_size)) = db_mtime.zip(db_size) else {
+                    return Ok(true);
+                };
                 let Ok(metadata) = std::fs::metadata(path) else {
                     log::info!(
                         "File no longer readable, needs rescan before its cached loudness is used: {}",
@@ -720,14 +719,10 @@ impl LoudnessDatabase {
                     return Ok(true);
                 };
 
-                let current_mtime = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64);
+                let current_mtime = metadata.modified().ok().and_then(file_modified_unix_nanos);
                 let current_size = i64::try_from(metadata.len()).ok();
 
-                if current_mtime != db_mtime || current_size != db_size {
+                if current_mtime != Some(db_mtime) || current_size != Some(db_size) {
                     log::info!(
                         "File changed, needs rescan: {} (mtime: {:?} -> {:?}, size: {:?} -> {:?})",
                         source,
@@ -908,6 +903,13 @@ fn unix_timestamp_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn file_modified_unix_nanos(modified: std::time::SystemTime) -> Option<i64> {
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -1002,6 +1004,60 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn same_size_rewrite_within_one_second_is_stale() {
+        let db = LoudnessDatabase::in_memory().unwrap();
+        let path = unique_temp_path("subsecond_mtime");
+        let epoch_second = 1_700_000_000;
+        let initial_mtime = UNIX_EPOCH
+            + std::time::Duration::from_secs(epoch_second)
+            + std::time::Duration::from_millis(100);
+        let rewritten_mtime = UNIX_EPOCH
+            + std::time::Duration::from_secs(epoch_second)
+            + std::time::Duration::from_millis(200);
+
+        std::fs::write(&path, b"initial").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(initial_mtime))
+            .unwrap();
+        let location = local(path.clone());
+        let track = TrackLoudness::new(&location, -18.0, -1.0, None, -14.0);
+        db.upsert(&track).unwrap();
+        assert!(db.get_fresh(&track.source).unwrap().is_some());
+
+        std::fs::write(&path, b"changed").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(rewritten_mtime))
+            .unwrap();
+        let stored_mtime = track.file_mtime.unwrap();
+        let current_mtime =
+            file_modified_unix_nanos(std::fs::metadata(&path).unwrap().modified().unwrap())
+                .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            track.file_size.unwrap() as u64
+        );
+        assert_eq!(
+            initial_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            rewritten_mtime
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        );
+        assert_ne!(stored_mtime, current_mtime);
+        assert!(db.needs_scan(&track.source).unwrap());
+        assert!(db.get_fresh(&track.source).unwrap().is_none());
+
+        let _ = std::fs::remove_file(path);
+    }
+
     fn unique_temp_path(tag: &str) -> std::path::PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1035,6 +1091,21 @@ mod tests {
         assert!(db.get(&track.source).unwrap().is_some());
     }
 
+    #[test]
+    fn absent_local_mtime_evidence_is_never_fresh() {
+        let db = LoudnessDatabase::in_memory().unwrap();
+        let path = unique_temp_path("missing_mtime");
+        std::fs::write(&path, b"initial").unwrap();
+        let mut track = TrackLoudness::new(&local(path.clone()), -18.0, -1.0, None, -14.0);
+        track.file_mtime = None;
+        db.upsert(&track).unwrap();
+
+        assert!(db.needs_scan(&track.source).unwrap());
+        assert!(db.get_fresh(&track.source).unwrap().is_none());
+
+        let _ = std::fs::remove_file(path);
+    }
+
     /// A record written by a *newer* scanner is no more trustworthy to this
     /// build than an older one, so exact version matching is required.
     #[test]
@@ -1049,6 +1120,21 @@ mod tests {
         assert!(db.needs_scan(&track.source).unwrap());
         assert!(db.get_fresh(&track.source).unwrap().is_none());
         assert_eq!(db.get_outdated_tracks().unwrap(), vec![track.source]);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_previous_scanner_version_needs_a_rescan() {
+        let db = LoudnessDatabase::in_memory().unwrap();
+        let path = unique_temp_path("old_version");
+        std::fs::write(&path, b"initial").unwrap();
+        let mut track = TrackLoudness::new(&local(path.clone()), -18.0, -1.0, None, -14.0);
+        track.scan_version = CURRENT_SCAN_VERSION - 1;
+        db.upsert(&track).unwrap();
+
+        assert!(db.needs_scan(&track.source).unwrap());
+        assert!(db.get_fresh(&track.source).unwrap().is_none());
 
         let _ = std::fs::remove_file(path);
     }
