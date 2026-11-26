@@ -56,6 +56,19 @@ pub struct StreamingDecoder {
 const DEFAULT_MAX_DECODED_PACKET_FRAMES: u64 = 65_536;
 const DECODED_SAMPLE_BYTES: usize = std::mem::size_of::<f64>();
 
+fn required_sample_rate(sample_rate: Option<u32>) -> Result<u32, DecoderError> {
+    sample_rate
+        .filter(|rate| *rate > 0)
+        .ok_or_else(|| DecoderError::Probe("audio track has no valid sample rate".to_string()))
+}
+
+fn required_channel_count(channels: Option<&Channels>) -> Result<usize, DecoderError> {
+    channels
+        .map(Channels::count)
+        .filter(|count| *count > 0)
+        .ok_or_else(|| DecoderError::Probe("audio track has no valid channel count".to_string()))
+}
+
 #[derive(Clone, Copy)]
 struct DecoderFrameRange {
     start: u64,
@@ -398,12 +411,8 @@ impl StreamingDecoder {
             .and_then(CodecParameters::audio)
             .ok_or(DecoderError::NoAudioTrack)?;
         let gapless_owner = GaplessOwner::for_codec(codec_params.codec);
-        let sample_rate = codec_params.sample_rate.unwrap_or(44100);
-        let channels = codec_params
-            .channels
-            .as_ref()
-            .map(Channels::count)
-            .unwrap_or(2);
+        let sample_rate = required_sample_rate(codec_params.sample_rate)?;
+        let channels = required_channel_count(codec_params.channels.as_ref())?;
         let channel_layout = layout_from_codec(codec_params.channels.as_ref(), channels);
         let bits_per_sample = codec_params.bits_per_sample;
         let total_frames = track.num_frames;
@@ -916,14 +925,33 @@ fn timestamp_to_frame_offset(
 #[cfg(test)]
 mod streaming_tests {
     use super::{
-        append_decoded_samples_within_budget, timestamp_to_frame_offset, DecodedBufferSizePlan,
-        GaplessOwner,
+        append_decoded_samples_within_budget, required_channel_count, required_sample_rate,
+        timestamp_to_frame_offset, DecodedBufferSizePlan, GaplessOwner,
     };
+    use symphonia::core::audio::Channels;
     use symphonia::core::codecs::audio::well_known::{
         CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_PCM_S16LE,
         CODEC_ID_VORBIS,
     };
     use symphonia::core::units::{TimeBase, Timestamp};
+
+    #[test]
+    fn probe_rejects_missing_or_zero_sample_rate() {
+        for sample_rate in [None, Some(0)] {
+            assert!(required_sample_rate(sample_rate).is_err());
+        }
+        assert_eq!(required_sample_rate(Some(48_000)).unwrap(), 48_000);
+    }
+
+    #[test]
+    fn probe_rejects_missing_or_empty_channel_layout() {
+        assert!(required_channel_count(None).is_err());
+        assert!(required_channel_count(Some(&Channels::None)).is_err());
+        assert_eq!(
+            required_channel_count(Some(&Channels::Discrete(2))).unwrap(),
+            2
+        );
+    }
 
     #[test]
     fn seek_timestamp_uses_track_timebase_and_start_offset() {
@@ -944,9 +972,9 @@ mod streaming_tests {
     /// Priming-aware containers (Symphonia's CAF demuxer in both fixed and
     /// variable packetization) stamp packets with presentation timestamps
     /// starting at `-delay` while `Track::start_ts` stays zero. The 2026-08
-    /// review: seek accounting stored the presentation offset while the
-    /// fallback delay/padding cursor runs in raw frames, so every post-seek
-    /// position was `delay` frames small and end padding leaked into output.
+    /// Seek accounting must use raw frames because the fallback delay/padding
+    /// cursor runs in that domain. A presentation offset made post-seek
+    /// positions `delay` frames too small and leaked end padding into output.
     #[test]
     fn seek_timestamp_converts_presentation_to_raw_for_fallback_delay() {
         // Mid-stream landing: raw = presentation + delay.
