@@ -1156,12 +1156,17 @@ labeled music corpus rather than pre-freezing an always-empty DTO shape.
 ### FFT convolution routing
 
 `FFTConvolver` uses direct FIR accumulation for IRs of up to eight taps per
-channel, overlap-save from nine through 4096 taps, and a 1024-frame partitioned
-tail for longer IRs. The short direct kernel keeps a fixed per-channel input
-history ring and allocates nothing while processing. It covers one-tap gain
-filters and short FIR kernels before they reach the FFT path. The public
-`strategy()` value classifies both short kernels as `OverlapSave`, and
-`fft_size()` reports the equivalent overlap-save size for stable diagnostics.
+channel, adaptive overlap-save for 2049–4033 taps, regular overlap-save for the
+remaining IRs through 4096 taps, and a 1024-frame partitioned tail for longer
+IRs. The adaptive route keeps its normal 8192-point plan and adds a 4096-point
+plan for callbacks that fit its overlap-save step. The shorter plan is useful
+from 2049 taps and up to 4033 taps for the measured 64-frame callback floor.
+The short direct kernel keeps a fixed per-channel input history ring and
+allocates nothing while processing. It covers one-tap gain filters and short
+FIR kernels before they reach the FFT path. The public `strategy()` value
+continues to classify direct, regular overlap-save, and adaptive overlap-save
+instances as `OverlapSave`, and `fft_size()` reports the equivalent regular
+overlap-save size for stable diagnostics.
 The benchmark keeps that public strategy label; a focused unit test pins the
 private direct/FFT boundary at eight/nine taps.
 Both kernels evaluate the same FIR for finite samples, with different
@@ -1207,6 +1212,27 @@ boundary rows passed in both modes. For the 65536-tap, six-channel, 64-frame
 callback, full-mode p99/maximum deadline utilization measured 6.17%/8.86%, and
 heavy-mode measured 6.98%/20.18%. Both stayed below the 40% and 50% limits.
 
+The adaptive overlap-save candidate was measured in a pinned 9-trial full run
+and a separate 18-trial-per-case callback experiment with forward and reverse
+case order. When the 4096-point plan can cover a whole callback, paired callback
+p95 medians improved by 33.6/101.5 μs for stereo/six-channel 64-frame blocks
+and 32.0/96.6 μs for 512-frame blocks. These savings are 2.52%/7.61% and
+0.30%/0.91% of the corresponding 48 kHz callback periods. IRs above 4033 taps
+do not allocate the second plan because it cannot cover the measured 64-frame
+minimum. The convolver's live allocation increases by about 229 KB for stereo
+and 361 KB for six channels in the adaptive range, while constructor allocation
+counts double and median setup time rises 52.9%. This cost is outside the audio
+callback. No repository workload trace establishes how often real playback
+uses these IR lengths and callback sizes, so the measurements describe the
+convolver path rather than whole-application CPU savings.
+
+The refined candidate's public full report contains 93 cases and 53 baseline
+comparisons, with 51 passing. The two over-5% comparisons are unchanged
+one-tap/64-frame controls at +6.57% and +7.39%, each about 0.05 ns/sample in
+absolute terms. Targeted adaptive callback measurements and the long-IR
+65536-tap controls passed. The short one-tap control timing has varied across
+earlier runs.
+
 | Report | Data |
 | --- | --- |
 | Full baseline | [`convolver-short-fir-full-baseline-2026-11-26.json`](data/convolver-short-fir-full-baseline-2026-11-26.json) |
@@ -1215,6 +1241,9 @@ heavy-mode measured 6.98%/20.18%. Both stayed below the 40% and 50% limits.
 | Eight-tap boundary candidate | [`direct-8-boundary-64-full-candidate-2026-11-26.json`](data/direct-8-boundary-64-full-candidate-2026-11-26.json) |
 | FIR EQ baseline | [`fir-eq-short-fir-clean-baseline-2026-11-26.json`](data/fir-eq-short-fir-clean-baseline-2026-11-26.json) |
 | FIR EQ candidate | [`fir-eq-short-fir-candidate-2026-11-26.json`](data/fir-eq-short-fir-candidate-2026-11-26.json) |
+| Adaptive overlap-save full baseline | [`convolver-adaptive-overlap-save-full-baseline-2026-11-27.json`](data/convolver-adaptive-overlap-save-full-baseline-2026-11-27.json) |
+| Adaptive overlap-save full candidate | [`convolver-adaptive-overlap-save-full-candidate-2026-11-27.json`](data/convolver-adaptive-overlap-save-full-candidate-2026-11-27.json) |
+| Adaptive overlap-save callback summary | [`convolver-adaptive-overlap-save-callback-summary-2026-11-27.csv`](data/convolver-adaptive-overlap-save-callback-summary-2026-11-27.csv) |
 
 The routing and partition size remain exposed as
 `PARTITIONED_CONVOLUTION_IR_THRESHOLD` and
