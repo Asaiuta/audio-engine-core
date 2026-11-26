@@ -276,13 +276,151 @@ fn test_partitioned_strategy_selected_for_long_ir() {
 }
 
 #[test]
-fn test_overlap_save_strategy_retained_for_short_ir() {
+fn overlap_save_strategy_is_retained_at_the_partition_boundary() {
     let channels = 2;
     let ir = synthetic_ir(PARTITIONED_CONVOLUTION_IR_THRESHOLD, channels);
     let conv = FFTConvolver::new(&ir, channels).unwrap();
 
+    assert!(matches!(&conv.engine, ConvolverEngine::OverlapSave(_)));
     assert_eq!(conv.strategy(), ConvolutionStrategy::OverlapSave);
     assert_eq!(conv.partition_size(), None);
+}
+
+#[test]
+fn adaptive_overlap_save_starts_after_the_2048_point_route() {
+    let channels = 2;
+    let regular = FFTConvolver::new(&synthetic_ir(2_048, channels), channels).unwrap();
+    let adaptive = FFTConvolver::new(&synthetic_ir(2_049, channels), channels).unwrap();
+
+    assert!(matches!(&regular.engine, ConvolverEngine::OverlapSave(_)));
+    assert!(matches!(
+        &adaptive.engine,
+        ConvolverEngine::AdaptiveOverlapSave(_)
+    ));
+    assert_eq!(adaptive.strategy(), ConvolutionStrategy::OverlapSave);
+    assert_eq!(adaptive.fft_size(), 8_192);
+}
+
+#[test]
+fn adaptive_overlap_save_stops_when_the_small_plan_cannot_fit_64_frames() {
+    let channels = 2;
+    let last_adaptive = FFTConvolver::new(&synthetic_ir(4_033, channels), channels).unwrap();
+    let first_regular = FFTConvolver::new(&synthetic_ir(4_034, channels), channels).unwrap();
+
+    assert!(matches!(
+        &last_adaptive.engine,
+        ConvolverEngine::AdaptiveOverlapSave(_)
+    ));
+    assert!(matches!(
+        &first_regular.engine,
+        ConvolverEngine::OverlapSave(_)
+    ));
+}
+
+#[test]
+fn adaptive_overlap_save_selects_small_fft_at_exact_callback_capacities() {
+    for (ir_frames, callback_frames, expected_small_plan) in [
+        (2_049, 2_047, true),
+        (2_049, 2_048, true),
+        (2_049, 2_049, false),
+        (4_033, 64, true),
+        (4_033, 65, false),
+    ] {
+        let convolver = FFTConvolver::new(&synthetic_ir(ir_frames, 1), 1).unwrap();
+        let ConvolverEngine::AdaptiveOverlapSave(engine) = &convolver.engine else {
+            panic!("expected adaptive overlap-save for {ir_frames} taps");
+        };
+
+        assert_eq!(
+            engine.selected_plan_is_small(callback_frames),
+            expected_small_plan,
+            "unexpected FFT plan for {ir_frames} taps and {callback_frames} frames"
+        );
+    }
+}
+
+#[test]
+fn adaptive_overlap_save_preserves_causal_output_when_callback_size_changes() {
+    let channels = 2;
+    let ir_frames = 2_049;
+    let total_frames = 4_096;
+    let ir = synthetic_ir(ir_frames, channels);
+    let input = synthetic_input(total_frames, channels);
+    let mut expected = vec![0.0; input.len()];
+
+    for frame in 0..total_frames {
+        for channel in 0..channels {
+            let mut sample = 0.0;
+            for tap in 0..=frame.min(ir_frames - 1) {
+                sample += input[(frame - tap) * channels + channel] * ir[tap * channels + channel];
+            }
+            expected[frame * channels + channel] = sample;
+        }
+    }
+
+    let mut into = FFTConvolver::new(&ir, channels).unwrap();
+    assert!(matches!(
+        &into.engine,
+        ConvolverEngine::AdaptiveOverlapSave(_)
+    ));
+    assert_eq!(into.strategy(), ConvolutionStrategy::OverlapSave);
+    assert_eq!(into.fft_size(), 8_192);
+    assert_eq!(into.partition_size(), None);
+
+    let mut actual = vec![0.0; input.len()];
+    let mut frame = 0;
+    for chunk_frames in [64, 3_000, 512, 520] {
+        let end = frame + chunk_frames;
+        let sample_range = frame * channels..end * channels;
+        into.process_into(&input[sample_range.clone()], &mut actual[sample_range])
+            .unwrap();
+        frame = end;
+    }
+    assert_eq!(frame, total_frames);
+    assert_close(&expected, &actual, 1.0e-8);
+
+    let mut inplace = FFTConvolver::new(&ir, channels).unwrap();
+    let mut actual_inplace = input.clone();
+    let mut frame = 0;
+    for chunk_frames in [64, 3_000, 512, 520] {
+        let end = frame + chunk_frames;
+        inplace
+            .process_inplace(&mut actual_inplace[frame * channels..end * channels])
+            .unwrap();
+        frame = end;
+    }
+    assert_close(&expected, &actual_inplace, 1.0e-8);
+}
+
+#[test]
+fn adaptive_overlap_save_processing_and_wet_transition_are_allocation_free() {
+    let channels = 2;
+    let ir = synthetic_ir(2_049, channels);
+    let mut convolver = FFTConvolver::new(&ir, channels).unwrap();
+    let small_input = synthetic_input(64, channels);
+    let mut small_output = vec![0.0; small_input.len()];
+    let large_input = synthetic_input(3_000, channels);
+    let mut large_output = vec![0.0; large_input.len()];
+    let mut inplace = large_input.clone();
+    let mut transition = small_input.clone();
+    let mut large_transition = large_input.clone();
+
+    assert_no_alloc::assert_no_alloc(|| {
+        convolver
+            .process_into(&small_input, &mut small_output)
+            .unwrap();
+        convolver
+            .process_into(&large_input, &mut large_output)
+            .unwrap();
+        convolver.process_inplace(&mut inplace).unwrap();
+        convolver
+            .process_inplace_with_wet_ramp(&mut transition, 0, 64, true)
+            .unwrap();
+        convolver
+            .process_inplace_with_wet_ramp(&mut large_transition, 0, 3_000, true)
+            .unwrap();
+        convolver.reset();
+    });
 }
 
 #[test]
@@ -800,6 +938,7 @@ fn partitioned_engine(conv: &FFTConvolver) -> &PartitionedConvolver {
         ConvolverEngine::Partitioned(engine) => engine,
         ConvolverEngine::Direct(_) => panic!("expected the partitioned engine"),
         ConvolverEngine::OverlapSave(_) => panic!("expected the partitioned engine"),
+        ConvolverEngine::AdaptiveOverlapSave(_) => panic!("expected the partitioned engine"),
     }
 }
 

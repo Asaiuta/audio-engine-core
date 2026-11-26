@@ -17,10 +17,9 @@ use late::LateTail;
 /// Per-channel IR length above which [`FFTConvolver::new`] selects the
 /// partitioned path.
 ///
-/// The value intentionally keeps current FIR EQ tap counts on the existing
-/// overlap-save path while routing room/reverb-length IRs to partitioned
-/// convolution. Re-run `audio_convolver_perf` and `audio_fir_eq_perf` before
-/// changing it.
+/// The value keeps FIR EQ tap counts through 2047 on overlap-save and routes
+/// longer room/reverb IRs to partitioned convolution. Re-run
+/// `audio_convolver_perf` and `audio_fir_eq_perf` before changing it.
 pub const PARTITIONED_CONVOLUTION_IR_THRESHOLD: usize = 4_096;
 
 /// Base partition size used by the long-IR convolution path.
@@ -29,6 +28,12 @@ pub const PARTITIONED_CONVOLUTION_PARTITION_SIZE: usize = 1_024;
 /// Direct accumulation is cheaper than an FFT for this bounded short-FIR range.
 /// The crossover is guarded by `audio_convolver_perf` cases from 1 through 32 taps.
 const DIRECT_CONVOLUTION_MAX_IR_FRAMES: usize = 8;
+const ADAPTIVE_OVERLAP_SAVE_MIN_IR_FRAMES: usize = 2_049;
+const ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE: usize = 4_096;
+// The measured short-callback floor keeps the small plan useful through 4033 taps.
+const ADAPTIVE_OVERLAP_SAVE_MIN_CALLBACK_FRAMES: usize = 64;
+const ADAPTIVE_OVERLAP_SAVE_MAX_IR_FRAMES: usize =
+    ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE - ADAPTIVE_OVERLAP_SAVE_MIN_CALLBACK_FRAMES + 1;
 
 /// Runtime convolution strategy selected for an [`FFTConvolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +59,7 @@ enum ConvolverEngine {
     OverlapSave(OverlapSaveConvolver),
     Partitioned(Box<PartitionedConvolver>),
     Direct(DirectConvolver),
+    AdaptiveOverlapSave(AdaptiveOverlapSaveConvolver),
 }
 
 impl FFTConvolver {
@@ -79,6 +85,12 @@ impl FFTConvolver {
             ConvolverEngine::Direct(DirectConvolver::new(ir_data, channels, ir_len_per_ch))
         } else if ir_len_per_ch > PARTITIONED_CONVOLUTION_IR_THRESHOLD {
             ConvolverEngine::Partitioned(Box::new(PartitionedConvolver::new(ir_data, channels)?))
+        } else if (ADAPTIVE_OVERLAP_SAVE_MIN_IR_FRAMES..=ADAPTIVE_OVERLAP_SAVE_MAX_IR_FRAMES)
+            .contains(&ir_len_per_ch)
+        {
+            ConvolverEngine::AdaptiveOverlapSave(AdaptiveOverlapSaveConvolver::new(
+                ir_data, channels,
+            ))
         } else {
             ConvolverEngine::OverlapSave(OverlapSaveConvolver::new(ir_data, channels))
         };
@@ -91,6 +103,7 @@ impl FFTConvolver {
         match &self.engine {
             ConvolverEngine::Direct(engine) => engine.ir_len,
             ConvolverEngine::OverlapSave(engine) => engine.ir_length(),
+            ConvolverEngine::AdaptiveOverlapSave(engine) => engine.ir_length(),
             ConvolverEngine::Partitioned(engine) => engine.ir_length(),
         }
     }
@@ -100,6 +113,7 @@ impl FFTConvolver {
         match &self.engine {
             ConvolverEngine::Direct(engine) => engine.channels,
             ConvolverEngine::OverlapSave(engine) => engine.channels,
+            ConvolverEngine::AdaptiveOverlapSave(engine) => engine.channels(),
             ConvolverEngine::Partitioned(engine) => engine.channels,
         }
     }
@@ -112,6 +126,7 @@ impl FFTConvolver {
         match &self.engine {
             ConvolverEngine::Direct(engine) => engine.fft_size,
             ConvolverEngine::OverlapSave(engine) => engine.fft_size(),
+            ConvolverEngine::AdaptiveOverlapSave(engine) => engine.fft_size(),
             ConvolverEngine::Partitioned(engine) => engine.fft_size(),
         }
     }
@@ -121,6 +136,7 @@ impl FFTConvolver {
         match &self.engine {
             ConvolverEngine::Direct(_) => ConvolutionStrategy::OverlapSave,
             ConvolverEngine::OverlapSave(_) => ConvolutionStrategy::OverlapSave,
+            ConvolverEngine::AdaptiveOverlapSave(_) => ConvolutionStrategy::OverlapSave,
             ConvolverEngine::Partitioned(_) => ConvolutionStrategy::Partitioned,
         }
     }
@@ -130,6 +146,7 @@ impl FFTConvolver {
         match &self.engine {
             ConvolverEngine::Direct(_) => None,
             ConvolverEngine::OverlapSave(_) => None,
+            ConvolverEngine::AdaptiveOverlapSave(_) => None,
             ConvolverEngine::Partitioned(engine) => Some(engine.partition_size()),
         }
     }
@@ -139,6 +156,7 @@ impl FFTConvolver {
         match &mut self.engine {
             ConvolverEngine::Direct(engine) => engine.reset(),
             ConvolverEngine::OverlapSave(engine) => engine.reset(),
+            ConvolverEngine::AdaptiveOverlapSave(engine) => engine.reset(),
             ConvolverEngine::Partitioned(engine) => engine.reset(),
         }
     }
@@ -168,6 +186,10 @@ impl FFTConvolver {
                 Ok(())
             }
             ConvolverEngine::OverlapSave(engine) => {
+                engine.process_into(input, output);
+                Ok(())
+            }
+            ConvolverEngine::AdaptiveOverlapSave(engine) => {
                 engine.process_into(input, output);
                 Ok(())
             }
@@ -218,6 +240,10 @@ impl FFTConvolver {
                 Ok(())
             }
             ConvolverEngine::OverlapSave(engine) => {
+                engine.process_inplace(buf);
+                Ok(())
+            }
+            ConvolverEngine::AdaptiveOverlapSave(engine) => {
                 engine.process_inplace(buf);
                 Ok(())
             }
@@ -316,6 +342,16 @@ impl FFTConvolver {
                 );
                 Ok(())
             }
+            ConvolverEngine::AdaptiveOverlapSave(engine) => {
+                engine.process_inplace_with_wet_transition(
+                    buf,
+                    start_frame,
+                    total_frames,
+                    start_wet,
+                    target_wet,
+                );
+                Ok(())
+            }
             ConvolverEngine::Partitioned(engine) => engine.process_inplace_with_wet_transition(
                 buf,
                 start_frame,
@@ -360,16 +396,45 @@ struct OverlapSaveConvolver {
     fft_scratch: Vec<Complex<f64>>,
 }
 
+/// Shares one input-history buffer between short- and full-size FFT plans.
+///
+/// The shorter transform is used only when it can process the whole caller
+/// block in one overlap-save chunk. Larger blocks use the default transform.
+#[derive(Clone)]
+struct AdaptiveOverlapSaveConvolver {
+    channels: usize,
+    ir_len: usize,
+    overlap_buffers: Vec<Vec<f64>>,
+    small: OverlapSavePlan,
+    large: OverlapSavePlan,
+}
+
+#[derive(Clone)]
+struct OverlapSavePlan {
+    fft_size: usize,
+    impulse_response_fft: Vec<Vec<Complex<f64>>>,
+    fft_forward: Arc<dyn RealToComplex<f64>>,
+    fft_inverse: Arc<dyn ComplexToReal<f64>>,
+    scratch_real: Vec<f64>,
+    scratch_spectrum: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+}
+
 impl OverlapSaveConvolver {
     fn new(ir_data: &[f64], channels: usize) -> Self {
-        let ir_len_total = ir_data.len();
-        let ir_len_per_ch = ir_len_total / channels;
-
+        let ir_len_per_ch = ir_data.len() / channels;
         // Pick a suitable FFT size (a power of two larger than 2*ir_len).
         let mut fft_size = 1;
         while fft_size < (ir_len_per_ch * 2) {
             fft_size <<= 1;
         }
+
+        Self::with_fft_size(ir_data, channels, fft_size)
+    }
+
+    fn with_fft_size(ir_data: &[f64], channels: usize, fft_size: usize) -> Self {
+        let ir_len_per_ch = ir_data.len() / channels;
+        debug_assert!(fft_size >= ir_len_per_ch);
 
         let mut planner = RealFftPlanner::<f64>::new();
         let fft_forward = planner.plan_fft_forward(fft_size);
@@ -700,6 +765,269 @@ impl OverlapSaveConvolver {
                     let dry = buf[index];
                     let filtered = self.scratch_real[i + ir_len - 1] * inv_n;
                     buf[index] = dry.mul_add(1.0 - wet, filtered * wet);
+                }
+                processed_frames += chunk_len;
+            }
+        }
+    }
+}
+
+impl OverlapSavePlan {
+    fn from_convolver(engine: OverlapSaveConvolver) -> (Self, Vec<Vec<f64>>) {
+        let OverlapSaveConvolver {
+            fft_size,
+            impulse_response_fft,
+            overlap_buffers,
+            channels: _,
+            ir_len: _,
+            fft_forward,
+            fft_inverse,
+            scratch_real,
+            scratch_spectrum,
+            fft_scratch,
+        } = engine;
+
+        (
+            Self {
+                fft_size,
+                impulse_response_fft,
+                fft_forward,
+                fft_inverse,
+                scratch_real,
+                scratch_spectrum,
+                fft_scratch,
+            },
+            overlap_buffers,
+        )
+    }
+
+    #[inline]
+    fn process_channel_chunk(&mut self, channel: usize) {
+        debug_assert_eq!(self.scratch_real.len(), self.fft_size);
+        debug_assert_eq!(self.scratch_spectrum.len(), self.fft_forward.complex_len());
+
+        if self
+            .fft_forward
+            .process_with_scratch(
+                &mut self.scratch_real,
+                &mut self.scratch_spectrum,
+                &mut self.fft_scratch,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        multiply_spectrum_in_place(
+            &mut self.scratch_spectrum,
+            &self.impulse_response_fft[channel],
+        );
+        let _ = self.fft_inverse.process_with_scratch(
+            &mut self.scratch_spectrum,
+            &mut self.scratch_real,
+            &mut self.fft_scratch,
+        );
+    }
+}
+
+impl AdaptiveOverlapSaveConvolver {
+    fn new(ir_data: &[f64], channels: usize) -> Self {
+        let ir_len = ir_data.len() / channels;
+        let (large, _) =
+            OverlapSavePlan::from_convolver(OverlapSaveConvolver::new(ir_data, channels));
+        let (small, overlap_buffers) =
+            OverlapSavePlan::from_convolver(OverlapSaveConvolver::with_fft_size(
+                ir_data,
+                channels,
+                ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE,
+            ));
+
+        Self {
+            channels,
+            ir_len,
+            overlap_buffers,
+            small,
+            large,
+        }
+    }
+
+    fn ir_length(&self) -> usize {
+        self.ir_len
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn fft_size(&self) -> usize {
+        self.large.fft_size
+    }
+
+    fn reset(&mut self) {
+        for overlap in &mut self.overlap_buffers {
+            overlap.fill(0.0);
+        }
+    }
+
+    fn selected_plan_is_small(&self, frames: usize) -> bool {
+        frames <= self.small.fft_size - self.ir_len + 1
+    }
+
+    #[inline]
+    fn process_into(&mut self, input: &[f64], output: &mut [f64]) {
+        debug_assert_eq!(input.len(), output.len());
+        let total_frames = input.len() / self.channels;
+        let use_small = self.selected_plan_is_small(total_frames);
+        let (plan, overlap_buffers) = if use_small {
+            (&mut self.small, &mut self.overlap_buffers)
+        } else {
+            (&mut self.large, &mut self.overlap_buffers)
+        };
+        let step_size = plan.fft_size - self.ir_len + 1;
+        let inv_n = 1.0 / plan.fft_size as f64;
+        output[total_frames * self.channels..].fill(0.0);
+
+        for (channel, overlap) in overlap_buffers.iter_mut().enumerate() {
+            let mut processed_frames = 0;
+            while processed_frames < total_frames {
+                let chunk_len = step_size.min(total_frames - processed_frames);
+                OverlapSaveConvolver::prepare_channel_chunk(
+                    &mut plan.scratch_real,
+                    overlap,
+                    input,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+                plan.process_channel_chunk(channel);
+                OverlapSaveConvolver::write_channel_output(
+                    &plan.scratch_real,
+                    output,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                    inv_n,
+                );
+                OverlapSaveConvolver::update_channel_overlap(
+                    overlap,
+                    input,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+                processed_frames += chunk_len;
+            }
+        }
+    }
+
+    #[inline]
+    fn process_inplace(&mut self, buffer: &mut [f64]) {
+        let total_frames = buffer.len() / self.channels;
+        let use_small = self.selected_plan_is_small(total_frames);
+        let (plan, overlap_buffers) = if use_small {
+            (&mut self.small, &mut self.overlap_buffers)
+        } else {
+            (&mut self.large, &mut self.overlap_buffers)
+        };
+        let step_size = plan.fft_size - self.ir_len + 1;
+        let inv_n = 1.0 / plan.fft_size as f64;
+
+        for (channel, overlap) in overlap_buffers.iter_mut().enumerate() {
+            let mut processed_frames = 0;
+            while processed_frames < total_frames {
+                let chunk_len = step_size.min(total_frames - processed_frames);
+                OverlapSaveConvolver::prepare_channel_chunk(
+                    &mut plan.scratch_real,
+                    overlap,
+                    buffer,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+                plan.process_channel_chunk(channel);
+                OverlapSaveConvolver::update_channel_overlap(
+                    overlap,
+                    buffer,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+                OverlapSaveConvolver::write_channel_output(
+                    &plan.scratch_real,
+                    buffer,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                    inv_n,
+                );
+                processed_frames += chunk_len;
+            }
+        }
+    }
+
+    #[inline]
+    fn process_inplace_with_wet_transition(
+        &mut self,
+        buffer: &mut [f64],
+        start_frame: usize,
+        total_frames: usize,
+        start_wet: f64,
+        target_wet: f64,
+    ) {
+        let total = buffer.len() / self.channels;
+        let use_small = self.selected_plan_is_small(total);
+        let (plan, overlap_buffers) = if use_small {
+            (&mut self.small, &mut self.overlap_buffers)
+        } else {
+            (&mut self.large, &mut self.overlap_buffers)
+        };
+        let step_size = plan.fft_size - self.ir_len + 1;
+        let inv_n = 1.0 / plan.fft_size as f64;
+
+        for (channel, overlap) in overlap_buffers.iter_mut().enumerate() {
+            let mut processed_frames = 0;
+            while processed_frames < total {
+                let chunk_len = step_size.min(total - processed_frames);
+                OverlapSaveConvolver::prepare_channel_chunk(
+                    &mut plan.scratch_real,
+                    overlap,
+                    buffer,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+                plan.process_channel_chunk(channel);
+                OverlapSaveConvolver::update_channel_overlap(
+                    overlap,
+                    buffer,
+                    self.channels,
+                    channel,
+                    processed_frames,
+                    chunk_len,
+                    self.ir_len,
+                );
+
+                for sample in 0..chunk_len {
+                    let frame = start_frame.saturating_add(processed_frames + sample);
+                    let wet = transition_weight(frame, total_frames, start_wet, target_wet);
+                    let index = (processed_frames + sample) * self.channels + channel;
+                    let dry = buffer[index];
+                    let filtered = plan.scratch_real[sample + self.ir_len - 1] * inv_n;
+                    buffer[index] = dry.mul_add(1.0 - wet, filtered * wet);
                 }
                 processed_frames += chunk_len;
             }
