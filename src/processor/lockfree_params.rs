@@ -156,6 +156,7 @@ struct RealtimeSnapshotControl<T> {
 }
 
 struct RealtimeSnapshot<T> {
+    owner: Arc<()>,
     current: AtomicPtr<T>,
     sequence: AtomicU64,
     control: Mutex<RealtimeSnapshotControl<T>>,
@@ -167,6 +168,7 @@ struct RealtimeSnapshot<T> {
 /// method during setup, then retain it for allocation-free block-boundary
 /// reads. The handle deliberately exposes no raw ownership operations.
 pub struct RealtimeSnapshotReader<T> {
+    owner: Arc<()>,
     hazard: Arc<AtomicPtr<T>>,
 }
 
@@ -185,6 +187,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl<T: Copy> RealtimeSnapshot<T> {
     fn new(snapshot: T) -> Self {
         Self {
+            owner: Arc::new(()),
             current: AtomicPtr::new(Box::into_raw(Box::new(snapshot))),
             sequence: AtomicU64::new(0),
             control: Mutex::new(RealtimeSnapshotControl {
@@ -199,10 +202,17 @@ impl<T: Copy> RealtimeSnapshot<T> {
         lock_unpoisoned(&self.control)
             .readers
             .push(Arc::clone(&hazard));
-        RealtimeSnapshotReader { hazard }
+        RealtimeSnapshotReader {
+            owner: Arc::clone(&self.owner),
+            hazard,
+        }
     }
 
     fn load_with_generation(&self, reader: &RealtimeSnapshotReader<T>) -> Option<(T, u64)> {
+        if !Arc::ptr_eq(&self.owner, &reader.owner) {
+            return None;
+        }
+
         let before = self.sequence.load(Ordering::SeqCst);
         if before & 1 != 0 {
             return None;
@@ -2182,5 +2192,24 @@ mod tests {
         );
         assert_eq!(snapshot.gains, [(UPDATES % 15) as f64; EQ_BANDS]);
         assert!(snapshot.enabled);
+    }
+
+    #[test]
+    fn realtime_reader_is_bound_to_its_publisher() {
+        let first = AtomicVolumeParams::new();
+        let second = AtomicVolumeParams::new();
+        let (reader, _, generation) = first.subscribe_realtime();
+
+        second.set_volume(0.25);
+        assert!(second
+            .load_realtime_if_changed_since(&reader, generation)
+            .is_none());
+
+        first.set_volume(0.5);
+        let (snapshot, next_generation) = first
+            .load_realtime_if_changed_since(&reader, generation)
+            .expect("matching reader observes its publisher");
+        assert_eq!(snapshot.volume, 0.5);
+        assert_eq!(next_generation, generation + 1);
     }
 }
