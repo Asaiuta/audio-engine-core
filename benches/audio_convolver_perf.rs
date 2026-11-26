@@ -21,9 +21,10 @@ const SAMPLE_RATE: f64 = 48_000.0;
 const CHANNEL_COUNTS: [usize; 2] = [2, 6];
 const SHORT_IR_CHANNEL_COUNTS: [usize; 3] = [1, 2, 6];
 const SHORT_IR_THROUGHPUT_FRAMES: usize = 64;
-const THROUGHPUT_IR_FRAMES: [usize; 20] = [
-    1, 2, 4, 5, 8, 16, 32, 64, 128, 256, 2_047, 2_048, 2_049, 4_095, 4_096, 4_097, 8_192, 16_384,
-    32_768, 65_536,
+const SHORT_IR_BOUNDARY_FRAMES: [usize; 4] = [4, 5, 8, 9];
+const THROUGHPUT_IR_FRAMES: [usize; 21] = [
+    1, 2, 4, 5, 8, 9, 16, 32, 64, 128, 256, 2_047, 2_048, 2_049, 4_095, 4_096, 4_097, 8_192,
+    16_384, 32_768, 65_536,
 ];
 const CALLBACK_IR_FRAMES: [usize; 5] = [4_097, 8_192, 16_384, 32_768, 65_536];
 const CALLBACK_FRAMES: [usize; 4] = [64, 128, 256, 512];
@@ -223,8 +224,13 @@ fn main() -> Result<(), String> {
         callback_partition_cycles,
         trials,
         warmup_iterations: WARMUP_ITERATIONS,
-        coverage: "steady_state_throughput+short_ir_64_frame_controls+long_ir_callback_burst"
-            .to_string(),
+        coverage: concat!(
+            "steady_state_throughput+",
+            "short_ir_64_frame_controls+",
+            "short_ir_boundary_64_frame_controls+",
+            "long_ir_callback_burst",
+        )
+        .to_string(),
         excludes: ["callback_chain", "device_write", "ir_construction"]
             .into_iter()
             .map(str::to_string)
@@ -254,6 +260,17 @@ fn main() -> Result<(), String> {
             throughput_iterations(throughput_base_iterations, 1),
             trials,
         )?);
+    }
+    for ir_frames in SHORT_IR_BOUNDARY_FRAMES {
+        for channels in CHANNEL_COUNTS {
+            cases.push(benchmark_throughput(
+                channels,
+                ir_frames,
+                SHORT_IR_THROUGHPUT_FRAMES,
+                throughput_iterations(throughput_base_iterations, ir_frames),
+                trials,
+            )?);
+        }
     }
     for ir_frames in CALLBACK_IR_FRAMES {
         for channels in CHANNEL_COUNTS {

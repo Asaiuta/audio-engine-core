@@ -28,7 +28,7 @@ pub const PARTITIONED_CONVOLUTION_PARTITION_SIZE: usize = 1_024;
 
 /// Direct accumulation is cheaper than an FFT for this bounded short-FIR range.
 /// The crossover is guarded by `audio_convolver_perf` cases from 1 through 32 taps.
-const DIRECT_CONVOLUTION_MAX_IR_FRAMES: usize = 4;
+const DIRECT_CONVOLUTION_MAX_IR_FRAMES: usize = 8;
 
 /// Runtime convolution strategy selected for an [`FFTConvolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

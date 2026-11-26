@@ -57,6 +57,7 @@ fn direct_short_firs_match_the_causal_oracle_across_channels_chunks_and_reset() 
             }
 
             let mut into = FFTConvolver::new(&ir, channels).unwrap();
+            assert!(matches!(&into.engine, ConvolverEngine::Direct(_)));
             assert_eq!(into.strategy(), ConvolutionStrategy::OverlapSave);
             assert_eq!(into.partition_size(), None);
             assert_eq!(into.fft_size(), (ir_frames * 2).next_power_of_two());
@@ -104,7 +105,7 @@ fn direct_short_firs_match_the_causal_oracle_across_channels_chunks_and_reset() 
 #[test]
 fn direct_short_fir_preserves_wet_ramp_across_calls() {
     let channels = 2;
-    let ir_frames = 4;
+    let ir_frames = 8;
     let total_frames = 96;
     let ir = synthetic_ir(ir_frames, channels);
     let input = synthetic_input(total_frames, channels);
@@ -147,7 +148,7 @@ fn direct_short_fir_preserves_wet_ramp_across_calls() {
 #[test]
 fn direct_short_fir_processing_and_reset_are_allocation_free() {
     let channels = 6;
-    let ir = synthetic_ir(4, channels);
+    let ir = synthetic_ir(8, channels);
     let mut convolver = FFTConvolver::new(&ir, channels).unwrap();
     assert!(matches!(&convolver.engine, ConvolverEngine::Direct(_)));
     let input = synthetic_input(512, channels);
@@ -177,6 +178,54 @@ fn one_tap_direct_path_keeps_non_finite_values_local_and_preserves_signed_zero()
     assert_eq!(output[2], f64::INFINITY);
     assert_eq!(output[3], f64::NEG_INFINITY);
     assert_eq!(output[4].to_bits(), (-0.0f64).to_bits());
+}
+
+#[test]
+fn eight_tap_direct_path_matches_causal_ieee_propagation_and_signed_zero() {
+    let ir = [
+        0.5, 0.25, -0.125, 0.0625, -0.03125, 0.015625, -0.0078125, 0.00390625,
+    ];
+    let mut input = synthetic_input(24, 1);
+    input[0] = -0.0;
+    input[3] = f64::NAN;
+    input[8] = f64::INFINITY;
+    input[15] = f64::NEG_INFINITY;
+
+    let mut expected = vec![0.0; input.len()];
+    for frame in 0..input.len() {
+        let mut sample = input[frame] * ir[0];
+        for tap in 1..ir.len() {
+            let previous = if tap <= frame {
+                input[frame - tap]
+            } else {
+                0.0
+            };
+            sample += previous * ir[tap];
+        }
+        expected[frame] = sample;
+    }
+
+    let mut convolver = FFTConvolver::new(&ir, 1).unwrap();
+    assert!(matches!(&convolver.engine, ConvolverEngine::Direct(_)));
+    let mut actual = vec![0.0; input.len()];
+    let mut frame = 0;
+    for chunk_frames in [3, 5, 7, 9] {
+        let end = frame + chunk_frames;
+        convolver
+            .process_into(&input[frame..end], &mut actual[frame..end])
+            .unwrap();
+        frame = end;
+    }
+
+    assert_eq!(frame, input.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        if expected.is_nan() {
+            assert!(actual.is_nan());
+        } else {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+    assert_eq!(actual[0].to_bits(), 0.0f64.to_bits());
 }
 
 #[test]
@@ -237,12 +286,12 @@ fn test_overlap_save_strategy_retained_for_short_ir() {
 }
 
 #[test]
-fn direct_fir_crossover_is_limited_to_four_taps() {
-    for ir_frames in 1..=DIRECT_CONVOLUTION_MAX_IR_FRAMES {
+fn direct_fir_crossover_is_limited_to_eight_taps() {
+    for ir_frames in 1..=8 {
         let conv = FFTConvolver::new(&vec![0.25; ir_frames], 1).unwrap();
         assert!(matches!(conv.engine, ConvolverEngine::Direct(_)));
     }
-    for ir_frames in DIRECT_CONVOLUTION_MAX_IR_FRAMES + 1..=8 {
+    for ir_frames in 9..=16 {
         let conv = FFTConvolver::new(&vec![0.25; ir_frames], 1).unwrap();
         assert!(matches!(conv.engine, ConvolverEngine::OverlapSave(_)));
     }
