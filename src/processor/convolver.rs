@@ -405,6 +405,7 @@ struct AdaptiveOverlapSaveConvolver {
     channels: usize,
     ir_len: usize,
     overlap_buffers: Vec<Vec<f64>>,
+    impulse_response_fft: Vec<Vec<Complex<f64>>>,
     small: OverlapSavePlan,
     large: OverlapSavePlan,
     workspace: OverlapSaveWorkspace,
@@ -415,9 +416,17 @@ struct OverlapSavePlan {
     fft_size: usize,
     spectrum_size: usize,
     fft_scratch_len: usize,
-    impulse_response_fft: Vec<Vec<Complex<f64>>>,
+    // The smaller zero-padded plan reuses every other bin of the large IR spectrum.
+    impulse_response_spectrum_stride: usize,
     fft_forward: Arc<dyn RealToComplex<f64>>,
     fft_inverse: Arc<dyn ComplexToReal<f64>>,
+}
+
+struct OverlapSaveConvolverParts {
+    plan: OverlapSavePlan,
+    overlap_buffers: Vec<Vec<f64>>,
+    workspace: OverlapSaveWorkspace,
+    impulse_response_fft: Vec<Vec<Complex<f64>>>,
 }
 
 #[derive(Clone)]
@@ -443,13 +452,19 @@ impl OverlapSaveConvolver {
         fft_size
     }
 
+    fn fft_plans(fft_size: usize) -> (Arc<dyn RealToComplex<f64>>, Arc<dyn ComplexToReal<f64>>) {
+        let mut planner = RealFftPlanner::<f64>::new();
+        (
+            planner.plan_fft_forward(fft_size),
+            planner.plan_fft_inverse(fft_size),
+        )
+    }
+
     fn with_fft_size(ir_data: &[f64], channels: usize, fft_size: usize) -> Self {
         let ir_len_per_ch = ir_data.len() / channels;
         debug_assert!(fft_size >= ir_len_per_ch);
 
-        let mut planner = RealFftPlanner::<f64>::new();
-        let fft_forward = planner.plan_fft_forward(fft_size);
-        let fft_inverse = planner.plan_fft_inverse(fft_size);
+        let (fft_forward, fft_inverse) = Self::fft_plans(fft_size);
         let spectrum_size = fft_forward.complex_len();
 
         let mut ir_ffts = Vec::with_capacity(channels);
@@ -596,7 +611,7 @@ impl OverlapSaveConvolver {
         }
 
         let ir_fft = &self.impulse_response_fft[channel];
-        multiply_spectrum_in_place(&mut self.scratch_spectrum, ir_fft);
+        multiply_spectrum_in_place(&mut self.scratch_spectrum, ir_fft, 1);
 
         let _ = self.fft_inverse.process_with_scratch(
             &mut self.scratch_spectrum,
@@ -780,7 +795,25 @@ impl OverlapSaveConvolver {
 }
 
 impl OverlapSavePlan {
-    fn from_convolver(engine: OverlapSaveConvolver) -> (Self, Vec<Vec<f64>>, OverlapSaveWorkspace) {
+    fn new(fft_size: usize, impulse_response_spectrum_stride: usize) -> Self {
+        let (fft_forward, fft_inverse) = OverlapSaveConvolver::fft_plans(fft_size);
+
+        Self {
+            fft_size,
+            spectrum_size: fft_forward.complex_len(),
+            fft_scratch_len: fft_forward
+                .get_scratch_len()
+                .max(fft_inverse.get_scratch_len()),
+            impulse_response_spectrum_stride,
+            fft_forward,
+            fft_inverse,
+        }
+    }
+
+    fn from_convolver(
+        engine: OverlapSaveConvolver,
+        impulse_response_spectrum_stride: usize,
+    ) -> OverlapSaveConvolverParts {
         let OverlapSaveConvolver {
             fft_size,
             impulse_response_fft,
@@ -800,25 +833,36 @@ impl OverlapSavePlan {
             fft_scratch,
         };
 
-        (
-            Self {
+        OverlapSaveConvolverParts {
+            plan: Self {
                 fft_size,
                 spectrum_size: fft_forward.complex_len(),
                 fft_scratch_len: workspace.fft_scratch.len(),
-                impulse_response_fft,
+                impulse_response_spectrum_stride,
                 fft_forward,
                 fft_inverse,
             },
             overlap_buffers,
             workspace,
-        )
+            impulse_response_fft,
+        }
     }
 
     #[inline]
-    fn process_channel_chunk(&self, channel: usize, workspace: &mut OverlapSaveWorkspace) {
+    fn process_channel_chunk(
+        &self,
+        impulse_response_fft: &[Complex<f64>],
+        workspace: &mut OverlapSaveWorkspace,
+    ) {
         debug_assert!(workspace.scratch_real.len() >= self.fft_size);
         debug_assert!(workspace.scratch_spectrum.len() >= self.spectrum_size);
         debug_assert!(workspace.fft_scratch.len() >= self.fft_scratch_len);
+        debug_assert_eq!(
+            impulse_response_fft
+                .len()
+                .div_ceil(self.impulse_response_spectrum_stride),
+            self.spectrum_size
+        );
 
         if self
             .fft_forward
@@ -834,7 +878,8 @@ impl OverlapSavePlan {
 
         multiply_spectrum_in_place(
             &mut workspace.scratch_spectrum[..self.spectrum_size],
-            &self.impulse_response_fft[channel],
+            impulse_response_fft,
+            self.impulse_response_spectrum_stride,
         );
         let _ = self.fft_inverse.process_with_scratch(
             &mut workspace.scratch_spectrum[..self.spectrum_size],
@@ -847,19 +892,19 @@ impl OverlapSavePlan {
 impl AdaptiveOverlapSaveConvolver {
     fn new(ir_data: &[f64], channels: usize) -> Self {
         let ir_len = ir_data.len() / channels;
-        let (large, _, workspace) =
-            OverlapSavePlan::from_convolver(OverlapSaveConvolver::new(ir_data, channels));
-        let (small, overlap_buffers, _) =
-            OverlapSavePlan::from_convolver(OverlapSaveConvolver::with_fft_size(
-                ir_data,
-                channels,
-                ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE,
-            ));
+        let OverlapSaveConvolverParts {
+            plan: large,
+            overlap_buffers,
+            workspace,
+            impulse_response_fft,
+        } = OverlapSavePlan::from_convolver(OverlapSaveConvolver::new(ir_data, channels), 1);
+        let small = OverlapSavePlan::new(ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE, 2);
 
         Self {
             channels,
             ir_len,
             overlap_buffers,
+            impulse_response_fft,
             small,
             large,
             workspace,
@@ -900,6 +945,7 @@ impl AdaptiveOverlapSaveConvolver {
         let ir_len = self.ir_len;
         let channels = self.channels;
         let workspace = &mut self.workspace;
+        let impulse_response_fft = &self.impulse_response_fft;
         output[total_frames * self.channels..].fill(0.0);
 
         for (channel, overlap) in self.overlap_buffers.iter_mut().enumerate() {
@@ -916,7 +962,7 @@ impl AdaptiveOverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                plan.process_channel_chunk(channel, workspace);
+                plan.process_channel_chunk(&impulse_response_fft[channel], workspace);
                 OverlapSaveConvolver::write_channel_output(
                     &workspace.scratch_real[..fft_size],
                     output,
@@ -952,6 +998,7 @@ impl AdaptiveOverlapSaveConvolver {
         let ir_len = self.ir_len;
         let channels = self.channels;
         let workspace = &mut self.workspace;
+        let impulse_response_fft = &self.impulse_response_fft;
 
         for (channel, overlap) in self.overlap_buffers.iter_mut().enumerate() {
             let mut processed_frames = 0;
@@ -967,7 +1014,7 @@ impl AdaptiveOverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                plan.process_channel_chunk(channel, workspace);
+                plan.process_channel_chunk(&impulse_response_fft[channel], workspace);
                 OverlapSaveConvolver::update_channel_overlap(
                     overlap,
                     buffer,
@@ -1010,6 +1057,7 @@ impl AdaptiveOverlapSaveConvolver {
         let ir_len = self.ir_len;
         let channels = self.channels;
         let workspace = &mut self.workspace;
+        let impulse_response_fft = &self.impulse_response_fft;
 
         for (channel, overlap) in self.overlap_buffers.iter_mut().enumerate() {
             let mut processed_frames = 0;
@@ -1025,7 +1073,7 @@ impl AdaptiveOverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                plan.process_channel_chunk(channel, workspace);
+                plan.process_channel_chunk(&impulse_response_fft[channel], workspace);
                 OverlapSaveConvolver::update_channel_overlap(
                     overlap,
                     buffer,
@@ -1729,8 +1777,14 @@ fn interleaved_ir_head(ir_data: &[f64], channels: usize, partition_size: usize) 
 }
 
 #[inline]
-fn multiply_spectrum_in_place(samples: &mut [Complex<f64>], ir_fft: &[Complex<f64>]) {
-    for (sample, ir) in samples.iter_mut().zip(ir_fft) {
+fn multiply_spectrum_in_place(
+    samples: &mut [Complex<f64>],
+    ir_fft: &[Complex<f64>],
+    ir_fft_stride: usize,
+) {
+    debug_assert_eq!(samples.len(), ir_fft.len().div_ceil(ir_fft_stride));
+
+    for (sample, ir) in samples.iter_mut().zip(ir_fft.iter().step_by(ir_fft_stride)) {
         let re = sample.re * ir.re - sample.im * ir.im;
         let im = sample.re * ir.im + sample.im * ir.re;
         sample.re = re;

@@ -346,10 +346,125 @@ fn adaptive_overlap_save_shared_workspace_covers_both_plans() {
         panic!("expected adaptive overlap-save");
     };
 
+    assert_eq!(engine.small.impulse_response_spectrum_stride, 2);
+    assert_eq!(engine.large.impulse_response_spectrum_stride, 1);
+    assert_eq!(engine.impulse_response_fft.len(), engine.channels);
+
     for plan in [&engine.small, &engine.large] {
         assert!(engine.workspace.scratch_real.len() >= plan.fft_size);
         assert!(engine.workspace.scratch_spectrum.len() >= plan.spectrum_size);
         assert!(engine.workspace.fft_scratch.len() >= plan.fft_scratch_len);
+    }
+}
+
+#[test]
+fn adaptive_small_ir_spectrum_matches_even_bins_from_large_plan() {
+    for (ir_frames, channels) in [(2_049, 1), (3_585, 2), (4_033, 6)] {
+        let ir = synthetic_ir(ir_frames, channels);
+        let adaptive = FFTConvolver::new(&ir, channels).unwrap();
+        let ConvolverEngine::AdaptiveOverlapSave(engine) = &adaptive.engine else {
+            panic!("expected adaptive overlap-save for {ir_frames} taps");
+        };
+        let small_reference = OverlapSaveConvolver::with_fft_size(
+            &ir,
+            channels,
+            ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE,
+        );
+
+        for (channel, (small_spectrum, large_spectrum)) in small_reference
+            .impulse_response_fft
+            .iter()
+            .zip(&engine.impulse_response_fft)
+            .enumerate()
+        {
+            assert_eq!(small_spectrum.len(), engine.small.spectrum_size);
+            assert_eq!(large_spectrum.len(), engine.large.spectrum_size);
+
+            for (bin, (small, large)) in small_spectrum
+                .iter()
+                .zip(large_spectrum.iter().step_by(2))
+                .enumerate()
+            {
+                let real_error = (small.re - large.re).abs();
+                let imaginary_error = (small.im - large.im).abs();
+                assert!(
+                    real_error.max(imaginary_error) <= 1.0e-8,
+                    "{ir_frames}-tap channel {channel} bin {bin} differs by {real_error:.3e}/{imaginary_error:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_small_ir_spectrum_reuse_matches_causal_output_across_sizes() {
+    for (ir_frames, channels) in [(2_049, 1), (3_585, 2), (4_033, 6)] {
+        let total_frames = 129;
+        let ir = synthetic_ir(ir_frames, channels);
+        let input = synthetic_input(total_frames, channels);
+        let mut expected = vec![0.0; input.len()];
+
+        for frame in 0..total_frames {
+            for channel in 0..channels {
+                let mut sample = 0.0;
+                for tap in 0..=frame.min(ir_frames - 1) {
+                    sample +=
+                        input[(frame - tap) * channels + channel] * ir[tap * channels + channel];
+                }
+                expected[frame * channels + channel] = sample;
+            }
+        }
+
+        let mut convolver = FFTConvolver::new(&ir, channels).unwrap();
+        let mut actual = vec![0.0; input.len()];
+        let mut start_frame = 0;
+        for chunk_frames in [64, 65] {
+            let end_frame = start_frame + chunk_frames;
+            let sample_range = start_frame * channels..end_frame * channels;
+            convolver
+                .process_into(&input[sample_range.clone()], &mut actual[sample_range])
+                .unwrap();
+            start_frame = end_frame;
+        }
+
+        assert_close(&expected, &actual, 1.0e-8);
+    }
+}
+
+#[test]
+fn adaptive_small_ir_spectrum_reuse_preserves_nonfinite_and_signed_zero_behavior() {
+    let channels = 1;
+    let input = synthetic_input(64, channels);
+    let mut signed_zero_ir = vec![0.0; 2_049];
+    for (tap, value) in signed_zero_ir.iter_mut().enumerate() {
+        *value = if tap % 2 == 0 { -0.0 } else { 0.0 };
+    }
+    signed_zero_ir[0] = 0.5;
+    signed_zero_ir[31] = -0.125;
+
+    let mut nonfinite_ir = vec![0.0; 2_049];
+    nonfinite_ir[17] = f64::NAN;
+
+    for ir in [&signed_zero_ir, &nonfinite_ir] {
+        let mut small_reference =
+            OverlapSaveConvolver::with_fft_size(ir, channels, ADAPTIVE_OVERLAP_SAVE_SMALL_FFT_SIZE);
+        let mut adaptive = FFTConvolver::new(ir, channels).unwrap();
+        let mut expected = vec![0.0; input.len()];
+        let mut actual = vec![0.0; input.len()];
+        small_reference.process_into(&input, &mut expected);
+        adaptive.process_into(&input, &mut actual).unwrap();
+
+        for (index, (&expected, &actual)) in expected.iter().zip(&actual).enumerate() {
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "sample {index} lost NaN propagation");
+            } else {
+                assert!(actual.is_finite(), "sample {index} became non-finite");
+                assert!(
+                    (expected - actual).abs() <= 1.0e-8,
+                    "sample {index} differs for signed-zero IR: {expected:.12e} vs {actual:.12e}"
+                );
+            }
+        }
     }
 }
 
