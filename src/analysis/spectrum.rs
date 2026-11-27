@@ -251,11 +251,7 @@ struct Tier {
     filled_samples: usize,
     input_samples_since_hop: usize,
     fft: Arc<dyn RealToComplex<f64>>,
-    window: Vec<f64>,
-    fft_input: Vec<f64>,
-    fft_spectrum: Vec<Complex<f64>>,
-    fft_scratch: Vec<Complex<f64>>,
-    magnitudes: Vec<f64>,
+    window: Arc<[f64]>,
     window_power_mean: f64,
     attack_alpha: f64,
     release_alpha: f64,
@@ -300,6 +296,12 @@ pub struct SpectrumAnalyzer {
 
     /// One tier in single-tier mode, or the three multi-resolution tiers.
     tiers: Vec<Tier>,
+    /// Shared FFT scratch and magnitude buffers reused across all tiers
+    /// (tiers are only evaluated sequentially inside `push` / `analyze`).
+    fft_input: Vec<f64>,
+    fft_spectrum: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    magnitudes: Vec<f64>,
     /// Maps each output band index to its tier index
     band_to_tier: Vec<usize>,
     /// Bin ranges aligned with output bands, interpreted in each band's tier.
@@ -323,6 +325,8 @@ pub struct SpectrumAnalyzer {
 
     /// Single-tier bin ranges; empty in multi-resolution mode.
     bin_ranges: Vec<(usize, usize)>,
+    /// Precomputed per-band tilt offsets in dB (empty when `tilt_db_per_octave == 0.0`).
+    band_tilt_db: Vec<f64>,
     /// Cached sample rate for single-tier bin ranges.
     bin_sample_rate: Option<u32>,
 }
@@ -403,13 +407,11 @@ impl SpectrumAnalyzer {
         sample_rate: u32,
         fft_size: usize,
         decimation: usize,
+        window: Arc<[f64]>,
+        window_power_mean: f64,
     ) -> Tier {
         let input_samples_per_hop = fft_size * decimation / config.hop_divisor;
         let fft = planner.plan_fft_forward(fft_size);
-        let fft_scratch_len = fft.get_scratch_len();
-        let window = Self::window_values(config.window, fft_size);
-        let window_power_mean =
-            window.iter().map(|value| value * value).sum::<f64>() / fft_size as f64;
         let (attack_alpha, release_alpha) =
             Self::smoothing_alphas(config, sample_rate, input_samples_per_hop);
 
@@ -423,10 +425,6 @@ impl SpectrumAnalyzer {
             input_samples_since_hop: 0,
             fft,
             window,
-            fft_input: vec![0.0; fft_size],
-            fft_spectrum: vec![Complex::new(0.0, 0.0); fft_size / 2 + 1],
-            fft_scratch: vec![Complex::new(0.0, 0.0); fft_scratch_len],
-            magnitudes: vec![0.0; fft_size.saturating_div(2).saturating_sub(1)],
             window_power_mean,
             attack_alpha,
             release_alpha,
@@ -552,7 +550,23 @@ impl SpectrumAnalyzer {
         }
 
         let mut planner = RealFftPlanner::<f64>::new();
-        let tier = Self::build_tier(&mut planner, &config, sample_rate, config.fft_size, 1);
+        let window: Arc<[f64]> = Arc::from(Self::window_values(config.window, config.fft_size));
+        let window_power_mean =
+            window.iter().map(|value| value * value).sum::<f64>() / config.fft_size as f64;
+        let tier = Self::build_tier(
+            &mut planner,
+            &config,
+            sample_rate,
+            config.fft_size,
+            1,
+            window,
+            window_power_mean,
+        );
+        let fft_scratch_len = tier.fft.get_scratch_len();
+        let fft_input = vec![0.0; config.fft_size];
+        let fft_spectrum = vec![Complex::new(0.0, 0.0); config.fft_size / 2 + 1];
+        let fft_scratch = vec![Complex::new(0.0, 0.0); fft_scratch_len];
+        let magnitudes = vec![0.0; config.fft_size.saturating_div(2).saturating_sub(1)];
         let result = vec![0.0; config.num_bins];
         let result_db = vec![config.db_min as f32; config.num_bins];
 
@@ -575,6 +589,10 @@ impl SpectrumAnalyzer {
             result,
 
             tiers: vec![tier],
+            fft_input,
+            fft_spectrum,
+            fft_scratch,
+            magnitudes,
             band_to_tier: Vec::new(),
             multi_band_ranges: Vec::new(),
             decimation_chain: None,
@@ -589,6 +607,7 @@ impl SpectrumAnalyzer {
             result_db,
 
             bin_ranges: Vec::with_capacity(config.num_bins),
+            band_tilt_db: Vec::new(),
             bin_sample_rate: None,
         };
 
@@ -615,6 +634,11 @@ impl SpectrumAnalyzer {
 
         let mut tiers = Vec::with_capacity(3);
         let mut planner = RealFftPlanner::<f64>::new();
+        let shared_fft_size = tier_sizes[0];
+        let shared_window: Arc<[f64]> =
+            Arc::from(Self::window_values(config.window, shared_fft_size));
+        let window_power_mean =
+            shared_window.iter().map(|value| value * value).sum::<f64>() / shared_fft_size as f64;
 
         // All three tiers use the same FFT size (base), but different decimation factors
         let decimations = [1, 4, 16];
@@ -623,10 +647,17 @@ impl SpectrumAnalyzer {
                 &mut planner,
                 &config,
                 sample_rate,
-                tier_sizes[0],
+                shared_fft_size,
                 decimation,
+                Arc::clone(&shared_window),
+                window_power_mean,
             ));
         }
+        let fft_scratch_len = tiers[0].fft.get_scratch_len();
+        let fft_input = vec![0.0; shared_fft_size];
+        let fft_spectrum = vec![Complex::new(0.0, 0.0); shared_fft_size / 2 + 1];
+        let fft_scratch = vec![Complex::new(0.0, 0.0); fft_scratch_len];
+        let magnitudes = vec![0.0; shared_fft_size.saturating_div(2).saturating_sub(1)];
 
         // Create decimation chain with 63-tap Kaiser beta=9.6 kernel
         let decimation_chain = Some(DecimationChain::new(PUSH_STEP_SAMPLES));
@@ -636,6 +667,8 @@ impl SpectrumAnalyzer {
             Self::assign_bands_to_tiers(config.num_bins, sample_rate, &tier_sizes);
 
         let result_db = vec![config.db_min as f32; config.num_bins];
+        let band_tilt_db =
+            Self::build_band_tilt_db(config.num_bins, sample_rate, config.tilt_db_per_octave);
 
         let prev_db = config
             .attack_ms
@@ -657,6 +690,10 @@ impl SpectrumAnalyzer {
 
             // Multi-resolution fields
             tiers,
+            fft_input,
+            fft_spectrum,
+            fft_scratch,
+            magnitudes,
             band_to_tier,
             multi_band_ranges,
             decimation_chain,
@@ -671,6 +708,7 @@ impl SpectrumAnalyzer {
             result_db,
 
             bin_ranges: Vec::new(),
+            band_tilt_db,
             bin_sample_rate: None,
         };
 
@@ -963,31 +1001,29 @@ impl SpectrumAnalyzer {
         self.input_consumed = 0;
     }
 
-    /// Compute band center frequency in Hz for the given band index.
-    fn compute_band_center_hz(&self, band_idx: usize) -> f64 {
+    fn build_band_tilt_db(num_bins: usize, sample_rate: u32, tilt_db_per_octave: f64) -> Vec<f64> {
+        if tilt_db_per_octave == 0.0 {
+            return Vec::new();
+        }
         let min_freq = MIN_FREQUENCY_HZ;
-        let max_freq = self.sample_rate as f64 / 2.0;
+        let max_freq = sample_rate as f64 / 2.0;
         let log_min = min_freq.log10();
         let log_max = max_freq.log10();
-        let num_bins = self.config.num_bins;
-
-        // Band edges
-        let band_frac = band_idx as f64 / num_bins as f64;
-        let f_low = 10.0_f64.powf(log_min + (log_max - log_min) * band_frac);
-
-        let band_frac_high = (band_idx + 1) as f64 / num_bins as f64;
-        let f_high = 10.0_f64.powf(log_min + (log_max - log_min) * band_frac_high);
-
-        // Geometric mean
-        (f_low * f_high).sqrt()
+        (0..num_bins)
+            .map(|band_idx| {
+                let band_frac = band_idx as f64 / num_bins as f64;
+                let f_low = 10.0_f64.powf(log_min + (log_max - log_min) * band_frac);
+                let band_frac_high = (band_idx + 1) as f64 / num_bins as f64;
+                let f_high = 10.0_f64.powf(log_min + (log_max - log_min) * band_frac_high);
+                let band_center_hz = (f_low * f_high).sqrt();
+                tilt_db_per_octave * (band_center_hz / TILT_PIVOT_HZ).log2()
+            })
+            .collect()
     }
 
+    #[inline]
     fn tilt_db_for_band(&self, band_idx: usize) -> f64 {
-        if self.config.tilt_db_per_octave == 0.0 {
-            return 0.0;
-        }
-        let band_center_hz = self.compute_band_center_hz(band_idx);
-        self.config.tilt_db_per_octave * (band_center_hz / TILT_PIVOT_HZ).log2()
+        self.band_tilt_db.get(band_idx).copied().unwrap_or(0.0)
     }
 
     fn apply_level_processing(
@@ -1041,34 +1077,34 @@ impl SpectrumAnalyzer {
     /// and bins the result.
     fn compute_spectrum_single_tier(&mut self) {
         {
-            let tier = &mut self.tiers[0];
+            let tier = &self.tiers[0];
 
             // ring_pos points to the next write location, which is the oldest sample.
             let split_point = tier.ring_pos;
             let older_len = tier.fft_size - split_point;
-            tier.fft_input[..older_len].copy_from_slice(&tier.ring_buffer[split_point..]);
-            tier.fft_input[older_len..].copy_from_slice(&tier.ring_buffer[..split_point]);
+            self.fft_input[..older_len].copy_from_slice(&tier.ring_buffer[split_point..]);
+            self.fft_input[older_len..].copy_from_slice(&tier.ring_buffer[..split_point]);
 
-            for (slot, &window) in tier.fft_input.iter_mut().zip(&tier.window) {
+            for (slot, &window) in self.fft_input.iter_mut().zip(tier.window.iter()) {
                 *slot *= window;
             }
 
-            debug_assert_eq!(tier.fft_input.len(), tier.fft_size);
-            debug_assert_eq!(tier.fft_spectrum.len(), tier.fft.complex_len());
+            debug_assert_eq!(self.fft_input.len(), tier.fft_size);
+            debug_assert_eq!(self.fft_spectrum.len(), tier.fft.complex_len());
             let _ = tier.fft.process_with_scratch(
-                &mut tier.fft_input,
-                &mut tier.fft_spectrum,
-                &mut tier.fft_scratch,
+                &mut self.fft_input,
+                &mut self.fft_spectrum,
+                &mut self.fft_scratch,
             );
 
             // Preserve the legacy single-tier magnitude arithmetic and its
             // `1..N/2` bin selection. For odd N this intentionally excludes
             // the highest positive-frequency bin, matching the original
             // complex-FFT implementation.
-            for (dst, c) in tier
+            for (dst, c) in self
                 .magnitudes
                 .iter_mut()
-                .zip(tier.fft_spectrum[1..tier.fft_size / 2].iter())
+                .zip(self.fft_spectrum[1..tier.fft_size / 2].iter())
             {
                 *dst = c.norm() / tier.fft_size as f64;
             }
@@ -1080,44 +1116,48 @@ impl SpectrumAnalyzer {
 
     /// Compute a spectrum from a specific tier (multi-resolution mode).
     fn compute_spectrum_tier(&mut self, tier_idx: usize) {
-        let tier = &mut self.tiers[tier_idx];
+        let (attack_alpha, release_alpha, input_samples_per_hop) = {
+            let tier = &self.tiers[tier_idx];
 
-        // Copy from ring buffer in chronological order
-        let split_point = tier.ring_pos;
-        let older_len = tier.fft_size - split_point;
+            // Copy from ring buffer in chronological order
+            let split_point = tier.ring_pos;
+            let older_len = tier.fft_size - split_point;
 
-        tier.fft_input[..older_len].copy_from_slice(&tier.ring_buffer[split_point..]);
-        tier.fft_input[older_len..].copy_from_slice(&tier.ring_buffer[..split_point]);
+            self.fft_input[..older_len].copy_from_slice(&tier.ring_buffer[split_point..]);
+            self.fft_input[older_len..].copy_from_slice(&tier.ring_buffer[..split_point]);
 
-        // Apply window
-        for (slot, &window) in tier.fft_input.iter_mut().zip(&tier.window) {
-            *slot *= window;
-        }
+            // Apply window
+            for (slot, &window) in self.fft_input.iter_mut().zip(tier.window.iter()) {
+                *slot *= window;
+            }
 
-        // Run FFT
-        debug_assert_eq!(tier.fft_input.len(), tier.fft_size);
-        let _ = tier.fft.process_with_scratch(
-            &mut tier.fft_input,
-            &mut tier.fft_spectrum,
-            &mut tier.fft_scratch,
-        );
+            // Run FFT
+            debug_assert_eq!(self.fft_input.len(), tier.fft_size);
+            let _ = tier.fft.process_with_scratch(
+                &mut self.fft_input,
+                &mut self.fft_spectrum,
+                &mut self.fft_scratch,
+            );
 
-        // Extract power spectrum: |X|² / N² (not magnitude)
-        // Convert before multiplying so supported large tiers remain correct
-        // on 32-bit targets, where `usize * usize` could overflow first.
-        let fft_size = tier.fft_size as f64;
-        let n_squared = fft_size * fft_size;
-        for (dst, c) in tier
-            .magnitudes
-            .iter_mut()
-            .zip(tier.fft_spectrum[1..tier.fft_size / 2].iter())
-        {
-            *dst = c.norm_sqr() / n_squared;
-        }
+            // Extract power spectrum: |X|² / N² (not magnitude)
+            // Convert before multiplying so supported large tiers remain correct
+            // on 32-bit targets, where `usize * usize` could overflow first.
+            let fft_size = tier.fft_size as f64;
+            let n_squared = fft_size * fft_size;
+            for (dst, c) in self
+                .magnitudes
+                .iter_mut()
+                .zip(self.fft_spectrum[1..tier.fft_size / 2].iter())
+            {
+                *dst = c.norm_sqr() / n_squared;
+            }
 
-        let attack_alpha = tier.attack_alpha;
-        let release_alpha = tier.release_alpha;
-        let input_samples_per_hop = tier.input_samples_per_hop;
+            (
+                tier.attack_alpha,
+                tier.release_alpha,
+                tier.input_samples_per_hop,
+            )
+        };
 
         // Only publish the bands owned by this tier. Other tiers retain their
         // latest independently timestamped values until their next update.
@@ -1134,7 +1174,7 @@ impl SpectrumAnalyzer {
         for band_idx in 0..self.bin_ranges.len() {
             let (idx_low, idx_high) = self.bin_ranges[band_idx];
             if idx_high > idx_low {
-                let sum: f64 = self.tiers[0].magnitudes[idx_low..idx_high]
+                let sum: f64 = self.magnitudes[idx_low..idx_high]
                     .iter()
                     .map(|m| m * m)
                     .sum();
@@ -1179,7 +1219,7 @@ impl SpectrumAnalyzer {
             let (idx_low, idx_high) = self.multi_band_ranges[band_idx];
             if idx_high > idx_low {
                 let tier = &self.tiers[tier_idx];
-                let sum_power: f64 = tier.magnitudes[idx_low..idx_high].iter().sum();
+                let sum_power: f64 = self.magnitudes[idx_low..idx_high].iter().sum();
                 let normalized_power = sum_power / tier.window_power_mean;
                 let mut db = 10.0 * (normalized_power + 1e-18).log10();
 
@@ -1271,7 +1311,7 @@ impl SpectrumAnalyzer {
         let max_freq = nyquist;
         let log_min = min_freq.log10();
         let log_max = max_freq.log10();
-        let magnitude_count = self.tiers[0].magnitudes.len();
+        let magnitude_count = self.magnitudes.len();
         let freq_per_bin = nyquist / magnitude_count.max(1) as f64;
 
         self.bin_ranges.clear();
@@ -1287,6 +1327,11 @@ impl SpectrumAnalyzer {
                 ((freq_high / freq_per_bin) as usize).clamp(idx_low + 1, magnitude_count);
             self.bin_ranges.push((idx_low, idx_high));
         }
+        self.band_tilt_db = Self::build_band_tilt_db(
+            self.config.num_bins,
+            sample_rate,
+            self.config.tilt_db_per_octave,
+        );
         self.bin_sample_rate = Some(sample_rate);
     }
 }
@@ -1330,10 +1375,10 @@ mod tests {
         let samples: Vec<f64> = (0..16).map(|index| (index as f64 * 0.1).sin()).collect();
         #[allow(deprecated)]
         let _ = analyzer.analyze(&samples, 48_000).unwrap();
-        let fft_input = analyzer.tiers[0].fft_input.clone();
-        let fft_spectrum = analyzer.tiers[0].fft_spectrum.clone();
-        let fft_scratch = analyzer.tiers[0].fft_scratch.clone();
-        let magnitudes = analyzer.tiers[0].magnitudes.clone();
+        let fft_input = analyzer.fft_input.clone();
+        let fft_spectrum = analyzer.fft_spectrum.clone();
+        let fft_scratch = analyzer.fft_scratch.clone();
+        let magnitudes = analyzer.magnitudes.clone();
         let result = analyzer.result.clone();
         let bin_ranges = analyzer.bin_ranges.clone();
         let bin_sample_rate = analyzer.bin_sample_rate;
@@ -1351,10 +1396,10 @@ mod tests {
             }
         });
 
-        assert_eq!(analyzer.tiers[0].fft_input, fft_input);
-        assert_eq!(analyzer.tiers[0].fft_spectrum, fft_spectrum);
-        assert_eq!(analyzer.tiers[0].fft_scratch, fft_scratch);
-        assert_eq!(analyzer.tiers[0].magnitudes, magnitudes);
+        assert_eq!(analyzer.fft_input, fft_input);
+        assert_eq!(analyzer.fft_spectrum, fft_spectrum);
+        assert_eq!(analyzer.fft_scratch, fft_scratch);
+        assert_eq!(analyzer.magnitudes, magnitudes);
         assert_eq!(analyzer.result, result);
         assert_eq!(analyzer.bin_ranges, bin_ranges);
         assert_eq!(analyzer.bin_sample_rate, bin_sample_rate);
@@ -1439,7 +1484,7 @@ mod tests {
 
         // The historical complex-FFT path selected `1..N/2`; for N=5 that
         // means only bin 1, even though the real half-spectrum also has bin 2.
-        assert_eq!(analyzer.tiers[0].magnitudes.len(), 1);
+        assert_eq!(analyzer.magnitudes.len(), 1);
         for (idx, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
             assert!(
                 (actual - expected).abs() <= 1e-6,
@@ -1947,7 +1992,7 @@ mod tests {
             analyzer.compute_spectrum_tier(tier_idx);
             let tier = &analyzer.tiers[tier_idx];
             *level_db =
-                10.0 * (tier.magnitudes.iter().sum::<f64>() / tier.window_power_mean).log10();
+                10.0 * (analyzer.magnitudes.iter().sum::<f64>() / tier.window_power_mean).log10();
         }
 
         let minimum = levels_db.iter().copied().fold(f64::INFINITY, f64::min);
@@ -2084,6 +2129,125 @@ mod tests {
     }
 
     #[test]
+    fn multi_resolution_tiers_share_each_window_without_changing_output() {
+        let windows = [
+            WindowFunction::Hann,
+            WindowFunction::BlackmanHarris4,
+            WindowFunction::Kaiser { beta: 0.0 },
+            WindowFunction::Kaiser { beta: 8.6 },
+            WindowFunction::Kaiser { beta: 50.0 },
+        ];
+        let samples: Vec<f64> = (0..100_000)
+            .map(|index| {
+                let time = index as f64 / 48_000.0;
+                0.31 * (std::f64::consts::TAU * 40.0 * time).sin()
+                    + 0.23 * (std::f64::consts::TAU * 997.0 * time).sin()
+                    + (index as f64 * 0.037).cos() * 0.07
+            })
+            .collect();
+
+        let assert_outputs_match = |left: &SpectrumAnalyzer, right: &SpectrumAnalyzer| {
+            for (left, right) in [
+                (left.spectrum(), right.spectrum()),
+                (left.spectrum_db(), right.spectrum_db()),
+            ] {
+                match (left, right) {
+                    (None, None) => {}
+                    (Some(left), Some(right)) => {
+                        assert_eq!(left.len(), right.len());
+                        for (index, (left, right)) in left.iter().zip(right).enumerate() {
+                            assert_eq!(
+                                left.to_bits(),
+                                right.to_bits(),
+                                "output bin {index} differs"
+                            );
+                        }
+                    }
+                    _ => panic!("shared and separate windows published at different times"),
+                }
+            }
+        };
+
+        for window in windows {
+            let config = SpectrumConfig {
+                num_bins: 128,
+                hop_divisor: 4,
+                window,
+                multi_resolution: true,
+                attack_ms: None,
+                release_ms: None,
+                peak_hold_ms: None,
+                tilt_db_per_octave: 0.0,
+                ..SpectrumConfig::default()
+            };
+            let mut shared = SpectrumAnalyzer::with_config(config.clone(), 48_000).unwrap();
+            let mut separate = SpectrumAnalyzer::with_config(config, 48_000).unwrap();
+
+            for tier in &shared.tiers[1..] {
+                assert!(Arc::ptr_eq(&shared.tiers[0].window, &tier.window));
+            }
+
+            let expected_window = SpectrumAnalyzer::window_values(window, 4_096);
+            let expected_power_mean = expected_window
+                .iter()
+                .map(|value| value * value)
+                .sum::<f64>()
+                / expected_window.len() as f64;
+            for tier in &shared.tiers {
+                assert_eq!(tier.window.as_ref(), expected_window.as_slice());
+                assert_eq!(
+                    tier.window_power_mean.to_bits(),
+                    expected_power_mean.to_bits()
+                );
+            }
+
+            for tier in &mut separate.tiers {
+                tier.window = Arc::from(tier.window.to_vec());
+            }
+            for left in 0..separate.tiers.len() {
+                for right in left + 1..separate.tiers.len() {
+                    assert!(!Arc::ptr_eq(
+                        &separate.tiers[left].window,
+                        &separate.tiers[right].window
+                    ));
+                }
+            }
+
+            let chunk_sizes = [1, 7, 64, 1_000];
+            let mut offset = 0;
+            let mut chunk_index = 0;
+            while offset < samples.len() {
+                let end =
+                    (offset + chunk_sizes[chunk_index % chunk_sizes.len()]).min(samples.len());
+                let chunk = &samples[offset..end];
+                assert_eq!(shared.push(chunk), separate.push(chunk));
+                assert_outputs_match(&shared, &separate);
+                offset = end;
+                chunk_index += 1;
+            }
+
+            shared.reset_streaming_state();
+            separate.reset_streaming_state();
+            assert!(shared.spectrum().is_none());
+            assert!(shared.spectrum_db().is_none());
+
+            let reset_samples: Vec<f64> = samples.iter().rev().map(|sample| -*sample).collect();
+            let reset_chunk_sizes = [1_000, 64, 7, 1];
+            let mut offset = 0;
+            let mut chunk_index = 0;
+            while offset < reset_samples.len() {
+                let end = (offset + reset_chunk_sizes[chunk_index % reset_chunk_sizes.len()])
+                    .min(reset_samples.len());
+                let chunk = &reset_samples[offset..end];
+                assert_eq!(shared.push(chunk), separate.push(chunk));
+                assert_outputs_match(&shared, &separate);
+                offset = end;
+                chunk_index += 1;
+            }
+        }
+    }
+
+    #[test]
     fn multi_resolution_band_assignment_matches_reference_and_passband_limits() {
         for (num_bins, tier_c_end, tier_b_end) in [(64, 8, 20), (128, 29, 54)] {
             let analyzer = SpectrumAnalyzer::with_config(
@@ -2137,7 +2301,7 @@ mod tests {
             }
             assert!(idx_low < idx_high, "empty range for band {band}");
             assert!(
-                idx_high <= tier.magnitudes.len(),
+                idx_high <= analyzer.magnitudes.len(),
                 "band {band} range {idx_low}..{idx_high} exceeds tier {tier_idx}"
             );
         }
