@@ -340,6 +340,20 @@ fn adaptive_overlap_save_selects_small_fft_at_exact_callback_capacities() {
 }
 
 #[test]
+fn adaptive_overlap_save_shared_workspace_covers_both_plans() {
+    let convolver = FFTConvolver::new(&synthetic_ir(2_049, 2), 2).unwrap();
+    let ConvolverEngine::AdaptiveOverlapSave(engine) = &convolver.engine else {
+        panic!("expected adaptive overlap-save");
+    };
+
+    for plan in [&engine.small, &engine.large] {
+        assert!(engine.workspace.scratch_real.len() >= plan.fft_size);
+        assert!(engine.workspace.scratch_spectrum.len() >= plan.spectrum_size);
+        assert!(engine.workspace.fft_scratch.len() >= plan.fft_scratch_len);
+    }
+}
+
+#[test]
 fn adaptive_overlap_save_preserves_causal_output_when_callback_size_changes() {
     let channels = 2;
     let ir_frames = 2_049;

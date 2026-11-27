@@ -1219,12 +1219,28 @@ p95 medians improved by 33.6/101.5 μs for stereo/six-channel 64-frame blocks
 and 32.0/96.6 μs for 512-frame blocks. These savings are 2.52%/7.61% and
 0.30%/0.91% of the corresponding 48 kHz callback periods. IRs above 4033 taps
 do not allocate the second plan because it cannot cover the measured 64-frame
-minimum. The convolver's live allocation increases by about 229 KB for stereo
-and 361 KB for six channels in the adaptive range, while constructor allocation
-counts double and median setup time rises 52.9%. This cost is outside the audio
-callback. No repository workload trace establishes how often real playback
-uses these IR lengths and callback sizes, so the measurements describe the
-convolver path rather than whole-application CPU savings.
+minimum. The initial dual-workspace build added 229,456 bytes for stereo and
+360,688 bytes for six channels over regular overlap-save. The shared-workspace
+refinement below reduces that net increase to 163,904 and 295,136 bytes,
+respectively. Constructor allocation calls remain about twice the regular
+overlap-save count. The earlier 52.9% median setup-time increase was measured
+before the workspace refinements and has not been remeasured. Setup work is
+outside the audio callback. No repository workload trace establishes how often
+real playback uses these IR lengths and callback sizes, so the measurements
+describe the convolver path rather than whole-application CPU savings.
+
+The adaptive plans now share the larger plan's processing workspace. A paired
+release allocator probe over 2049, 3585, and 4033 taps measured 65,552 fewer
+live bytes per adaptive convolver. Reusing the IR-transform staging arrays for
+processing also reduced construction peak by 32,768 bytes in the adaptive range
+and 65,536 bytes for regular 8192-point overlap-save. Constructor allocation
+calls fell by two for adaptive instances and one for regular overlap-save. The
+callback timing trials did not show a consistent direction, so the demonstrated
+benefit is memory reduction rather than a claimed speedup.
+
+| Report | Data |
+| --- | --- |
+| Adaptive shared-workspace memory comparison | [`convolver-adaptive-shared-workspace-memory-2026-11-27.csv`](data/convolver-adaptive-shared-workspace-memory-2026-11-27.csv) |
 
 The refined candidate's public full report contains 93 cases and 53 baseline
 comparisons, with 51 passing. The two over-5% comparisons are unchanged
