@@ -386,14 +386,7 @@ struct OverlapSaveConvolver {
     // Cached real-FFT plans to avoid recreating on each process call
     fft_forward: Arc<dyn RealToComplex<f64>>,
     fft_inverse: Arc<dyn ComplexToReal<f64>>,
-    // Pre-allocated time-domain block reused as both real FFT input and
-    // inverse output. `realfft` mutates its input, so this is scratch too.
-    scratch_real: Vec<f64>,
-    // Pre-allocated half-spectrum for the current block.
-    scratch_spectrum: Vec<Complex<f64>>,
-    // Workspace for `process_with_scratch`; the plain `process` convenience
-    // method allocates its scratch on every call, which is not realtime-safe.
-    fft_scratch: Vec<Complex<f64>>,
+    workspace: OverlapSaveWorkspace,
 }
 
 /// Shares one input-history buffer between short- and full-size FFT plans.
@@ -502,9 +495,60 @@ impl OverlapSaveConvolver {
             ir_len: ir_len_per_ch,
             fft_forward,
             fft_inverse,
-            scratch_real,
-            scratch_spectrum,
-            fft_scratch,
+            workspace: OverlapSaveWorkspace {
+                scratch_real,
+                scratch_spectrum,
+                fft_scratch,
+            },
+        }
+    }
+
+    fn new_head_with_shared_plans(
+        ir_data: &[f64],
+        channels: usize,
+        head_frames: usize,
+        fft_size: usize,
+        fft_forward: Arc<dyn RealToComplex<f64>>,
+        fft_inverse: Arc<dyn ComplexToReal<f64>>,
+        workspace: &mut OverlapSaveWorkspace,
+    ) -> Self {
+        let ir_len = ir_data.len() / channels;
+        let active_head_frames = ir_len.min(head_frames);
+        let spectrum_size = fft_forward.complex_len();
+        debug_assert!(workspace.scratch_real.len() >= fft_size);
+        debug_assert!(workspace.fft_scratch.len() >= fft_forward.get_scratch_len());
+
+        let mut ir_ffts = Vec::with_capacity(channels);
+        let mut overlap_bufs = Vec::with_capacity(channels);
+
+        for channel in 0..channels {
+            let mut spectrum = vec![Complex::new(0.0, 0.0); spectrum_size];
+            workspace.scratch_real[..fft_size].fill(0.0);
+            for frame in 0..active_head_frames {
+                workspace.scratch_real[frame] = ir_data[frame * channels + channel];
+            }
+            let _ = fft_forward.process_with_scratch(
+                &mut workspace.scratch_real[..fft_size],
+                &mut spectrum,
+                &mut workspace.fft_scratch[..fft_forward.get_scratch_len()],
+            );
+            ir_ffts.push(spectrum);
+            overlap_bufs.push(vec![0.0; head_frames - 1]);
+        }
+
+        Self {
+            fft_size,
+            impulse_response_fft: ir_ffts,
+            overlap_buffers: overlap_bufs,
+            channels,
+            ir_len: head_frames,
+            fft_forward,
+            fft_inverse,
+            workspace: OverlapSaveWorkspace {
+                scratch_real: Vec::new(),
+                scratch_spectrum: Vec::new(),
+                fft_scratch: Vec::new(),
+            },
         }
     }
 
@@ -594,40 +638,101 @@ impl OverlapSaveConvolver {
     /// invariant; release builds leave the block untransformed rather than
     /// panicking on the audio thread.
     #[inline]
-    fn process_channel_chunk_fft(&mut self, channel: usize) {
-        debug_assert_eq!(self.scratch_real.len(), self.fft_size);
-        debug_assert_eq!(self.scratch_spectrum.len(), self.fft_forward.complex_len());
+    fn process_channel_chunk_fft_with_workspace(
+        fft_size: usize,
+        fft_forward: &dyn RealToComplex<f64>,
+        fft_inverse: &dyn ComplexToReal<f64>,
+        ir_fft: &[Complex<f64>],
+        workspace: &mut OverlapSaveWorkspace,
+    ) {
+        let spectrum_size = fft_forward.complex_len();
+        debug_assert!(workspace.scratch_real.len() >= fft_size);
+        debug_assert!(workspace.scratch_spectrum.len() >= spectrum_size);
 
-        if self
-            .fft_forward
+        if fft_forward
             .process_with_scratch(
-                &mut self.scratch_real,
-                &mut self.scratch_spectrum,
-                &mut self.fft_scratch,
+                &mut workspace.scratch_real[..fft_size],
+                &mut workspace.scratch_spectrum[..spectrum_size],
+                &mut workspace.fft_scratch,
             )
             .is_err()
         {
             return;
         }
 
-        let ir_fft = &self.impulse_response_fft[channel];
-        multiply_spectrum_in_place(&mut self.scratch_spectrum, ir_fft, 1);
+        multiply_spectrum_in_place(&mut workspace.scratch_spectrum[..spectrum_size], ir_fft, 1);
 
-        let _ = self.fft_inverse.process_with_scratch(
-            &mut self.scratch_spectrum,
-            &mut self.scratch_real,
-            &mut self.fft_scratch,
+        let _ = fft_inverse.process_with_scratch(
+            &mut workspace.scratch_spectrum[..spectrum_size],
+            &mut workspace.scratch_real[..fft_size],
+            &mut workspace.fft_scratch,
         );
     }
 
     #[inline]
     fn process_into(&mut self, input: &[f64], output: &mut [f64]) {
+        let Self {
+            fft_size,
+            impulse_response_fft,
+            overlap_buffers,
+            channels,
+            ir_len,
+            fft_forward,
+            fft_inverse,
+            workspace,
+        } = self;
+        Self::process_into_parts(
+            *fft_size,
+            *channels,
+            *ir_len,
+            impulse_response_fft,
+            overlap_buffers,
+            fft_forward.as_ref(),
+            fft_inverse.as_ref(),
+            workspace,
+            input,
+            output,
+        );
+    }
+
+    #[inline]
+    fn process_into_with_workspace(
+        &mut self,
+        input: &[f64],
+        output: &mut [f64],
+        workspace: &mut OverlapSaveWorkspace,
+    ) {
+        Self::process_into_parts(
+            self.fft_size,
+            self.channels,
+            self.ir_len,
+            &self.impulse_response_fft,
+            &mut self.overlap_buffers,
+            self.fft_forward.as_ref(),
+            self.fft_inverse.as_ref(),
+            workspace,
+            input,
+            output,
+        );
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process_into_parts(
+        fft_size: usize,
+        channels: usize,
+        ir_len: usize,
+        impulse_response_fft: &[Vec<Complex<f64>>],
+        overlap_buffers: &mut [Vec<f64>],
+        fft_forward: &dyn RealToComplex<f64>,
+        fft_inverse: &dyn ComplexToReal<f64>,
+        workspace: &mut OverlapSaveWorkspace,
+        input: &[f64],
+        output: &mut [f64],
+    ) {
         debug_assert_eq!(input.len(), output.len());
 
-        let channels = self.channels;
         let total_frames = input.len() / channels;
-        let fft_size = self.fft_size;
-        let ir_len = self.ir_len;
         let step_size = fft_size - ir_len + 1;
         let inv_n = 1.0 / fft_size as f64;
 
@@ -642,8 +747,8 @@ impl OverlapSaveConvolver {
                 let chunk_len = std::cmp::min(step_size, total_frames - processed_frames);
 
                 Self::prepare_channel_chunk(
-                    &mut self.scratch_real,
-                    &self.overlap_buffers[ch],
+                    &mut workspace.scratch_real[..fft_size],
+                    &overlap_buffers[ch],
                     input,
                     channels,
                     ch,
@@ -651,9 +756,15 @@ impl OverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                self.process_channel_chunk_fft(ch);
+                Self::process_channel_chunk_fft_with_workspace(
+                    fft_size,
+                    fft_forward,
+                    fft_inverse,
+                    &impulse_response_fft[ch],
+                    workspace,
+                );
                 Self::write_channel_output(
-                    &self.scratch_real,
+                    &workspace.scratch_real[..fft_size],
                     output,
                     channels,
                     ch,
@@ -664,7 +775,7 @@ impl OverlapSaveConvolver {
                 );
 
                 Self::update_channel_overlap(
-                    &mut self.overlap_buffers[ch],
+                    &mut overlap_buffers[ch],
                     input,
                     channels,
                     ch,
@@ -698,7 +809,7 @@ impl OverlapSaveConvolver {
                 let chunk_len = std::cmp::min(step_size, total_frames - processed_frames);
 
                 Self::prepare_channel_chunk(
-                    &mut self.scratch_real,
+                    &mut self.workspace.scratch_real[..fft_size],
                     &self.overlap_buffers[ch],
                     buf,
                     channels,
@@ -707,7 +818,13 @@ impl OverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                self.process_channel_chunk_fft(ch);
+                Self::process_channel_chunk_fft_with_workspace(
+                    fft_size,
+                    self.fft_forward.as_ref(),
+                    self.fft_inverse.as_ref(),
+                    &self.impulse_response_fft[ch],
+                    &mut self.workspace,
+                );
 
                 // Save the original input for the overlap BEFORE writing
                 // output: the next chunk needs the input history, not the
@@ -723,7 +840,7 @@ impl OverlapSaveConvolver {
                 );
 
                 Self::write_channel_output(
-                    &self.scratch_real,
+                    &self.workspace.scratch_real[..fft_size],
                     buf,
                     channels,
                     ch,
@@ -759,7 +876,7 @@ impl OverlapSaveConvolver {
             while processed_frames < total {
                 let chunk_len = std::cmp::min(step_size, total - processed_frames);
                 Self::prepare_channel_chunk(
-                    &mut self.scratch_real,
+                    &mut self.workspace.scratch_real[..fft_size],
                     &self.overlap_buffers[ch],
                     buf,
                     channels,
@@ -768,7 +885,13 @@ impl OverlapSaveConvolver {
                     chunk_len,
                     ir_len,
                 );
-                self.process_channel_chunk_fft(ch);
+                Self::process_channel_chunk_fft_with_workspace(
+                    fft_size,
+                    self.fft_forward.as_ref(),
+                    self.fft_inverse.as_ref(),
+                    &self.impulse_response_fft[ch],
+                    &mut self.workspace,
+                );
                 // The overlap must see the original input, before any sample
                 // is replaced by the mixed output.
                 Self::update_channel_overlap(
@@ -785,7 +908,7 @@ impl OverlapSaveConvolver {
                     let wet = transition_weight(frame, total_frames, start_wet, target_wet);
                     let index = (processed_frames + i) * channels + ch;
                     let dry = buf[index];
-                    let filtered = self.scratch_real[i + ir_len - 1] * inv_n;
+                    let filtered = self.workspace.scratch_real[i + ir_len - 1] * inv_n;
                     buf[index] = dry.mul_add(1.0 - wet, filtered * wet);
                 }
                 processed_frames += chunk_len;
@@ -822,16 +945,8 @@ impl OverlapSavePlan {
             ir_len: _,
             fft_forward,
             fft_inverse,
-            scratch_real,
-            scratch_spectrum,
-            fft_scratch,
+            workspace,
         } = engine;
-
-        let workspace = OverlapSaveWorkspace {
-            scratch_real,
-            scratch_spectrum,
-            fft_scratch,
-        };
 
         OverlapSaveConvolverParts {
             plan: Self {
@@ -1244,10 +1359,7 @@ struct PartitionedConvolver {
     channel_states: Vec<PartitionedChannelState>,
     fft_forward: Arc<dyn RealToComplex<f64>>,
     fft_inverse: Arc<dyn ComplexToReal<f64>>,
-    scratch_real: Vec<f64>,
-    scratch_spectrum: Vec<Complex<f64>>,
-    // Workspace for real FFT processing; plain `process` allocates per call.
-    fft_scratch: Vec<Complex<f64>>,
+    workspace: OverlapSaveWorkspace,
     block_pos: usize,
     history_cursor: usize,
     inv_fft_size: f64,
@@ -1316,9 +1428,26 @@ impl PartitionedConvolver {
         let fft_forward = planner.plan_fft_forward(fft_size);
         let fft_inverse = planner.plan_fft_inverse(fft_size);
         let spectrum_size = fft_forward.complex_len();
+        let mut workspace = OverlapSaveWorkspace {
+            scratch_real: vec![0.0; fft_size],
+            scratch_spectrum: vec![Complex::new(0.0, 0.0); spectrum_size],
+            fft_scratch: vec![
+                Complex::new(0.0, 0.0);
+                fft_forward
+                    .get_scratch_len()
+                    .max(fft_inverse.get_scratch_len())
+            ],
+        };
 
-        let head_ir = interleaved_ir_head(ir_data, channels, partition_size);
-        let head = OverlapSaveConvolver::new(&head_ir, channels);
+        let head = OverlapSaveConvolver::new_head_with_shared_plans(
+            ir_data,
+            channels,
+            partition_size,
+            fft_size,
+            Arc::clone(&fft_forward),
+            Arc::clone(&fft_inverse),
+            &mut workspace,
+        );
         let mut channel_states = Vec::with_capacity(channels);
 
         for channel in 0..channels {
@@ -1327,16 +1456,21 @@ impl PartitionedConvolver {
             for partition in 0..tail_partitions {
                 let start_frame = partition_size * (partition + 1);
                 let frames = early_len.saturating_sub(start_frame).min(partition_size);
-                let mut input = vec![0.0; fft_size];
+                workspace.scratch_real.fill(0.0);
                 let spectrum_start = partition * spectrum_size;
                 let spectrum_end = spectrum_start + spectrum_size;
 
                 for frame in 0..frames {
-                    input[frame] = ir_data[(start_frame + frame) * channels + channel];
+                    workspace.scratch_real[frame] =
+                        ir_data[(start_frame + frame) * channels + channel];
                 }
 
                 fft_forward
-                    .process(&mut input, &mut tail_ir_ffts[spectrum_start..spectrum_end])
+                    .process_with_scratch(
+                        &mut workspace.scratch_real,
+                        &mut tail_ir_ffts[spectrum_start..spectrum_end],
+                        &mut workspace.fft_scratch,
+                    )
                     .map_err(|_| ProcessError::Backend {
                         processor: "FFTConvolver",
                         operation: "construct partition spectra",
@@ -1368,14 +1502,7 @@ impl PartitionedConvolver {
             head,
             late_tail,
             channel_states,
-            scratch_real: vec![0.0; fft_size],
-            scratch_spectrum: vec![Complex::new(0.0, 0.0); spectrum_size],
-            fft_scratch: vec![
-                Complex::new(0.0, 0.0);
-                fft_forward
-                    .get_scratch_len()
-                    .max(fft_inverse.get_scratch_len())
-            ],
+            workspace,
             fft_forward,
             fft_inverse,
             block_pos: 0,
@@ -1417,8 +1544,8 @@ impl PartitionedConvolver {
         }
         self.block_pos = 0;
         self.history_cursor = 0;
-        self.scratch_real.fill(0.0);
-        self.scratch_spectrum.fill(Complex::new(0.0, 0.0));
+        self.workspace.scratch_real.fill(0.0);
+        self.workspace.scratch_spectrum.fill(Complex::new(0.0, 0.0));
         self.spread_quanta_done = self.spread_quanta_total;
         self.spread_schedule_error = 0;
         self.spread_channel = 0;
@@ -1447,7 +1574,8 @@ impl PartitionedConvolver {
     fn process_into(&mut self, input: &[f64], output: &mut [f64]) -> Result<(), ProcessError> {
         debug_assert_eq!(input.len(), output.len());
 
-        self.head.process_into(input, output);
+        self.head
+            .process_into_with_workspace(input, output, &mut self.workspace);
         self.add_partitioned_tail(input, output)?;
         if let Some(late_tail) = &mut self.late_tail {
             late_tail.process_into(input, output)?;
@@ -1467,8 +1595,11 @@ impl PartitionedConvolver {
             let end = start + chunk_samples;
 
             self.inplace_scratch[..chunk_samples].copy_from_slice(&buf[start..end]);
-            self.head
-                .process_into(&self.inplace_scratch[..chunk_samples], &mut buf[start..end]);
+            self.head.process_into_with_workspace(
+                &self.inplace_scratch[..chunk_samples],
+                &mut buf[start..end],
+                &mut self.workspace,
+            );
             self.add_partitioned_tail_from_scratch(chunk_samples, &mut buf[start..end])?;
             if let Some(late_tail) = &mut self.late_tail {
                 late_tail
@@ -1497,8 +1628,11 @@ impl PartitionedConvolver {
             let start = processed_frames * self.channels;
             let end = start + chunk_samples;
             self.inplace_scratch[..chunk_samples].copy_from_slice(&buf[start..end]);
-            self.head
-                .process_into(&self.inplace_scratch[..chunk_samples], &mut buf[start..end]);
+            self.head.process_into_with_workspace(
+                &self.inplace_scratch[..chunk_samples],
+                &mut buf[start..end],
+                &mut self.workspace,
+            );
             self.add_partitioned_tail_from_scratch(chunk_samples, &mut buf[start..end])?;
             if let Some(late_tail) = &mut self.late_tail {
                 late_tail
@@ -1592,7 +1726,7 @@ impl PartitionedConvolver {
         // Partitions 1..tail_partitions read history committed at least one
         // full period ago; partition 0 is only available at the boundary.
         let partition = self.spread_partition;
-        let spectrum_size = self.scratch_spectrum.len();
+        let spectrum_size = self.workspace.scratch_spectrum.len();
         let history_start = self.spread_history_slot * spectrum_size;
         let ir_start = partition * spectrum_size;
 
@@ -1643,7 +1777,7 @@ impl PartitionedConvolver {
         let tail_partitions = self.tail_partitions;
         let partition_size = self.partition_size;
         let inv_fft_size = self.inv_fft_size;
-        let spectrum_size = self.scratch_spectrum.len();
+        let spectrum_size = self.workspace.scratch_spectrum.len();
         // The boundary commit already advanced the cursor, so the newest block
         // sits one slot behind it.
         let newest_slot = (self.history_cursor + tail_partitions - 1) % tail_partitions;
@@ -1651,8 +1785,7 @@ impl PartitionedConvolver {
         let Self {
             channel_states,
             fft_inverse,
-            scratch_real,
-            fft_scratch,
+            workspace,
             ..
         } = self;
 
@@ -1680,7 +1813,11 @@ impl PartitionedConvolver {
             // The inverse FFT consumes the accumulator; clear it afterwards so
             // the next period's spread quanta start from zero.
             fft_inverse
-                .process_with_scratch(&mut state.tail_accum_spectrum, scratch_real, fft_scratch)
+                .process_with_scratch(
+                    &mut state.tail_accum_spectrum,
+                    &mut workspace.scratch_real,
+                    &mut workspace.fft_scratch,
+                )
                 .map_err(|_| ProcessError::Backend {
                     processor: "FFTConvolver",
                     operation: "inverse partition FFT",
@@ -1690,8 +1827,9 @@ impl PartitionedConvolver {
 
             for frame in 0..partition_size {
                 state.tail_output_block[frame] =
-                    scratch_real[frame] * inv_fft_size + state.tail_overlap[frame];
-                state.tail_overlap[frame] = scratch_real[frame + partition_size] * inv_fft_size;
+                    workspace.scratch_real[frame] * inv_fft_size + state.tail_overlap[frame];
+                state.tail_overlap[frame] =
+                    workspace.scratch_real[frame + partition_size] * inv_fft_size;
             }
         }
 
@@ -1710,18 +1848,18 @@ impl PartitionedConvolver {
     fn commit_input_block(&mut self) -> Result<(), ProcessError> {
         let history_slot = self.history_cursor;
         let partition_size = self.partition_size;
-        let spectrum_size = self.scratch_spectrum.len();
+        let spectrum_size = self.workspace.scratch_spectrum.len();
 
         for channel in 0..self.channels {
-            self.scratch_real[..partition_size]
+            self.workspace.scratch_real[..partition_size]
                 .copy_from_slice(&self.channel_states[channel].input_block);
-            self.scratch_real[partition_size..].fill(0.0);
+            self.workspace.scratch_real[partition_size..].fill(0.0);
 
             self.fft_forward
                 .process_with_scratch(
-                    &mut self.scratch_real,
-                    &mut self.scratch_spectrum,
-                    &mut self.fft_scratch,
+                    &mut self.workspace.scratch_real,
+                    &mut self.workspace.scratch_spectrum,
+                    &mut self.workspace.fft_scratch,
                 )
                 .map_err(|_| ProcessError::Backend {
                     processor: "FFTConvolver",
@@ -1732,7 +1870,7 @@ impl PartitionedConvolver {
             let state = &mut self.channel_states[channel];
             let spectrum_start = history_slot * spectrum_size;
             state.input_history_ffts[spectrum_start..spectrum_start + spectrum_size]
-                .copy_from_slice(&self.scratch_spectrum);
+                .copy_from_slice(&self.workspace.scratch_spectrum);
             state.input_block.fill(0.0);
         }
 
@@ -1761,21 +1899,6 @@ fn transition_weight(frame: usize, total_frames: usize, start_wet: f64, target_w
     start_wet + (target_wet - start_wet) * smooth
 }
 
-fn interleaved_ir_head(ir_data: &[f64], channels: usize, partition_size: usize) -> Vec<f64> {
-    let ir_len = ir_data.len() / channels;
-    let head_frames = ir_len.min(partition_size);
-    let mut head = vec![0.0; partition_size * channels];
-
-    for frame in 0..head_frames {
-        let src_start = frame * channels;
-        let dst_start = frame * channels;
-        head[dst_start..dst_start + channels]
-            .copy_from_slice(&ir_data[src_start..src_start + channels]);
-    }
-
-    head
-}
-
 #[inline]
 fn multiply_spectrum_in_place(
     samples: &mut [Complex<f64>],
@@ -1783,6 +1906,24 @@ fn multiply_spectrum_in_place(
     ir_fft_stride: usize,
 ) {
     debug_assert_eq!(samples.len(), ir_fft.len().div_ceil(ir_fft_stride));
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if ir_fft_stride == 1 {
+            // SAFETY: AVX2+FMA checked above; `samples.len() == ir_fft.len()`.
+            unsafe {
+                multiply_spectrum_stride1_avx2_fma(samples, ir_fft);
+            }
+            return;
+        }
+        if ir_fft_stride == 2 {
+            // SAFETY: AVX2+FMA checked above; `samples.len() == ir_fft.len().div_ceil(2)`.
+            unsafe {
+                multiply_spectrum_stride2_avx2_fma(samples, ir_fft);
+            }
+            return;
+        }
+    }
 
     for (sample, ir) in samples.iter_mut().zip(ir_fft.iter().step_by(ir_fft_stride)) {
         let re = sample.re * ir.re - sample.im * ir.im;
@@ -1793,12 +1934,145 @@ fn multiply_spectrum_in_place(
 }
 
 #[inline]
-fn accumulate_spectrum_in_place(
+pub(super) fn accumulate_spectrum_in_place(
     accumulator: &mut [Complex<f64>],
     input_fft: &[Complex<f64>],
     ir_fft: &[Complex<f64>],
 ) {
+    debug_assert_eq!(accumulator.len(), input_fft.len());
+    debug_assert_eq!(accumulator.len(), ir_fft.len());
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2+FMA checked above; all three slices have identical length.
+        unsafe {
+            accumulate_spectrum_avx2_fma(accumulator, input_fft, ir_fft);
+        }
+        return;
+    }
+
     for ((acc, input), ir) in accumulator.iter_mut().zip(input_fft).zip(ir_fft) {
+        let re = input.re * ir.re - input.im * ir.im;
+        let im = input.re * ir.im + input.im * ir.re;
+        acc.re += re;
+        acc.im += im;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn multiply_spectrum_stride1_avx2_fma(
+    samples: &mut [Complex<f64>],
+    ir_fft: &[Complex<f64>],
+) {
+    use std::arch::x86_64::{
+        _mm256_fmaddsub_pd, _mm256_loadu_pd, _mm256_movedup_pd, _mm256_mul_pd, _mm256_permute_pd,
+        _mm256_storeu_pd,
+    };
+
+    let len = samples.len();
+    let pairs = len / 2;
+    let s_ptr = samples.as_mut_ptr() as *mut f64;
+    let ir_ptr = ir_fft.as_ptr() as *const f64;
+
+    for pair in 0..pairs {
+        let offset = pair * 4;
+        let a = _mm256_loadu_pd(s_ptr.add(offset));
+        let b = _mm256_loadu_pd(ir_ptr.add(offset));
+        let b_re = _mm256_movedup_pd(b);
+        let b_im = _mm256_permute_pd(b, 0b1111);
+        let a_swap = _mm256_permute_pd(a, 0b0101);
+        let prod = _mm256_fmaddsub_pd(a, b_re, _mm256_mul_pd(a_swap, b_im));
+        _mm256_storeu_pd(s_ptr.add(offset), prod);
+    }
+
+    if !len.is_multiple_of(2) {
+        let tail = len - 1;
+        let sample = &mut samples[tail];
+        let ir = ir_fft[tail];
+        let re = sample.re * ir.re - sample.im * ir.im;
+        let im = sample.re * ir.im + sample.im * ir.re;
+        sample.re = re;
+        sample.im = im;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn multiply_spectrum_stride2_avx2_fma(
+    samples: &mut [Complex<f64>],
+    ir_fft: &[Complex<f64>],
+) {
+    use std::arch::x86_64::{
+        _mm256_fmaddsub_pd, _mm256_loadu_pd, _mm256_movedup_pd, _mm256_mul_pd,
+        _mm256_permute2f128_pd, _mm256_permute_pd, _mm256_storeu_pd,
+    };
+
+    let len = samples.len();
+    let pairs = len / 2;
+    let s_ptr = samples.as_mut_ptr() as *mut f64;
+    let ir_ptr = ir_fft.as_ptr() as *const f64;
+
+    for pair in 0..pairs {
+        let s_off = pair * 4;
+        let ir_off = pair * 8;
+        let a = _mm256_loadu_pd(s_ptr.add(s_off));
+        let ir0 = _mm256_loadu_pd(ir_ptr.add(ir_off));
+        let ir1 = _mm256_loadu_pd(ir_ptr.add(ir_off + 4));
+        let b = _mm256_permute2f128_pd(ir0, ir1, 0x20);
+        let b_re = _mm256_movedup_pd(b);
+        let b_im = _mm256_permute_pd(b, 0b1111);
+        let a_swap = _mm256_permute_pd(a, 0b0101);
+        let prod = _mm256_fmaddsub_pd(a, b_re, _mm256_mul_pd(a_swap, b_im));
+        _mm256_storeu_pd(s_ptr.add(s_off), prod);
+    }
+
+    if !len.is_multiple_of(2) {
+        let tail = len - 1;
+        let sample = &mut samples[tail];
+        let ir = ir_fft[tail * 2];
+        let re = sample.re * ir.re - sample.im * ir.im;
+        let im = sample.re * ir.im + sample.im * ir.re;
+        sample.re = re;
+        sample.im = im;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_spectrum_avx2_fma(
+    accumulator: &mut [Complex<f64>],
+    input_fft: &[Complex<f64>],
+    ir_fft: &[Complex<f64>],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_fmaddsub_pd, _mm256_loadu_pd, _mm256_movedup_pd, _mm256_mul_pd,
+        _mm256_permute_pd, _mm256_storeu_pd,
+    };
+
+    let len = accumulator.len();
+    let pairs = len / 2;
+    let acc_ptr = accumulator.as_mut_ptr() as *mut f64;
+    let in_ptr = input_fft.as_ptr() as *const f64;
+    let ir_ptr = ir_fft.as_ptr() as *const f64;
+
+    for pair in 0..pairs {
+        let offset = pair * 4;
+        let a = _mm256_loadu_pd(in_ptr.add(offset));
+        let b = _mm256_loadu_pd(ir_ptr.add(offset));
+        let cur = _mm256_loadu_pd(acc_ptr.add(offset));
+        let b_re = _mm256_movedup_pd(b);
+        let b_im = _mm256_permute_pd(b, 0b1111);
+        let a_swap = _mm256_permute_pd(a, 0b0101);
+        let prod = _mm256_fmaddsub_pd(a, b_re, _mm256_mul_pd(a_swap, b_im));
+        _mm256_storeu_pd(acc_ptr.add(offset), _mm256_add_pd(cur, prod));
+    }
+
+    if !len.is_multiple_of(2) {
+        let tail = len - 1;
+        let acc = &mut accumulator[tail];
+        let input = input_fft[tail];
+        let ir = ir_fft[tail];
         let re = input.re * ir.re - input.im * ir.im;
         let im = input.re * ir.im + input.im * ir.re;
         acc.re += re;
