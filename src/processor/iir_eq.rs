@@ -138,6 +138,7 @@ pub struct IirEqualizer {
     target_bands: Vec<[BiquadSection; EQ_BANDS]>, // target filters (new params) [channel][band]
     target_gains: Vec<f64>,                // target gain per band (dB)
     smooth_counter: Vec<u32>,              // samples remaining in crossfade per band
+    unity_bands: [bool; EQ_BANDS],
     channels: usize,
     enabled: bool,
 }
@@ -160,6 +161,7 @@ impl IirEqualizer {
             target_bands,
             target_gains: vec![0.0; EQ_BANDS],
             smooth_counter: vec![0u32; EQ_BANDS],
+            unity_bands: [true; EQ_BANDS],
             channels,
             enabled: false,
         }
@@ -230,6 +232,7 @@ impl IirEqualizer {
                 BiquadSection::peaking_eq(freq, gain_db, Self::Q, sample_rate);
         }
         self.target_gains[band_idx] = gain_db;
+        self.unity_bands[band_idx] = gain_db == 0.0;
         // Start crossfade for this band
         self.smooth_counter[band_idx] = EQ_SMOOTH_SAMPLES;
     }
@@ -264,8 +267,14 @@ impl IirEqualizer {
         debug_assert!(self.bands.len() >= self.channels);
         debug_assert!(self.target_bands.len() >= self.channels);
         let frames = buffer.len() / self.channels;
+        let settled = self.smooth_counter.iter().all(|&counter| counter == 0);
 
-        if self.channels == 2 && self.smooth_counter.iter().all(|&counter| counter == 0) {
+        if settled && self.unity_bands.iter().any(|&unity| unity) {
+            self.process_settled_sparse(buffer);
+            return;
+        }
+
+        if self.channels == 2 && settled {
             self.process_settled_stereo(buffer);
             return;
         }
@@ -313,6 +322,22 @@ impl IirEqualizer {
                 right = band.process(right);
             }
             frame[1] = right;
+        }
+    }
+
+    fn process_settled_sparse(&mut self, buffer: &mut [f64]) {
+        debug_assert!(self.smooth_counter.iter().all(|&counter| counter == 0));
+        for frame in buffer.chunks_exact_mut(self.channels) {
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let mut output = *sample;
+                for band in 0..EQ_BANDS {
+                    if self.unity_bands[band] && output.is_finite() && output != 0.0 {
+                        continue;
+                    }
+                    output = self.bands[channel][band].process(output);
+                }
+                *sample = output;
+            }
         }
     }
 
@@ -581,11 +606,77 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         assert!(max_abs <= 1.0e-12, "max_abs={max_abs:.3e}");
+        assert_bank_bit_equal(&fast, &regular);
+    }
+
+    #[test]
+    fn settled_sparse_path_preserves_exceptional_input_classification() {
+        let gains = [6.0, 0.00005, -3.0, 0.0, 2.0, 0.0, -1.0, 0.0, 4.0, 0.0];
+        let mut regular = IirEqualizer::new(2, 48_000.0);
+        let mut fast = IirEqualizer::new(2, 48_000.0);
+        regular.set_enabled(true);
+        fast.set_enabled(true);
+        regular.set_all_bands(&gains, 48_000.0).unwrap();
+        fast.set_all_bands(&gains, 48_000.0).unwrap();
+
+        let mut silence = vec![0.0; 2 * (EQ_SMOOTH_SAMPLES as usize + 1)];
+        let mut fast_silence = silence.clone();
+        regular.process(&mut silence);
+        fast.process(&mut fast_silence);
+
+        let mut expected = [-0.0, 0.25, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.4];
+        let mut actual = expected;
+        regular.process_sample_by_sample_for_test(&mut expected);
+        fast.process(&mut actual);
+        for (&actual, &expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.is_nan(), expected.is_nan());
+            assert_eq!(actual.is_infinite(), expected.is_infinite());
+            if actual.is_finite() && expected.is_finite() {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn settled_sparse_path_matches_full_recurrence_for_channel_layouts() {
+        let gains = [6.0, 0.00005, -3.0, 0.0, 2.0, 0.0, -1.0, 0.0, 4.0, 0.0];
+        for channels in [1, 3, 6] {
+            let mut reference = IirEqualizer::new(channels, 48_000.0);
+            let mut sparse = IirEqualizer::new(channels, 48_000.0);
+            reference.set_enabled(true);
+            sparse.set_enabled(true);
+            reference.set_all_bands(&gains, 48_000.0).unwrap();
+            sparse.set_all_bands(&gains, 48_000.0).unwrap();
+            assert!(!sparse.unity_bands[1], "tiny nonzero gain is not unity");
+            assert!(sparse.unity_bands[3], "exact zero gain is unity");
+
+            let mut silence = vec![0.0; channels * (EQ_SMOOTH_SAMPLES as usize + 1)];
+            let mut sparse_silence = silence.clone();
+            reference.process(&mut silence);
+            sparse.process(&mut sparse_silence);
+
+            let mut expected: Vec<f64> = (0..channels * 257)
+                .map(|index| {
+                    let phase = index as f64;
+                    0.24 * (phase * 0.031).sin() + 0.08 * (phase * 0.17).cos()
+                })
+                .collect();
+            for sample in expected.iter_mut().step_by(31) {
+                *sample = -0.0;
+            }
+            let mut actual = expected.clone();
+            reference.process_sample_by_sample_for_test(&mut expected);
+            sparse.process(&mut actual);
+
+            assert_eq!(actual, expected, "channels={channels}");
+            assert_bank_bit_equal(&sparse, &reference);
+        }
     }
 
     fn assert_bank_bit_equal(actual: &IirEqualizer, expected: &IirEqualizer) {
         assert_eq!(actual.channels, expected.channels, "channels");
         assert_eq!(actual.target_gains, expected.target_gains, "target gains");
+        assert_eq!(actual.unity_bands, expected.unity_bands, "unity bands");
         assert_eq!(
             actual.smooth_counter, expected.smooth_counter,
             "transition counters"

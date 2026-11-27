@@ -461,6 +461,8 @@ pub struct DynamicLoudness {
     last_applied_gains: [f64; LOUDNESS_BANDS_N],
     /// Whether each band currently has non-identity coefficients.
     active_bands: [bool; LOUDNESS_BANDS_N],
+    /// Active-band bitset keeps the sparse path free of per-band tests.
+    active_band_mask: u8,
     /// Maximum boost per band (dB)
     max_gains: [f64; LOUDNESS_BANDS_N],
     /// Reference volume in dB (above this, no compensation)
@@ -517,6 +519,7 @@ impl DynamicLoudness {
             smoothers,
             last_applied_gains: [f64::NAN; LOUDNESS_BANDS_N],
             active_bands: [false; LOUDNESS_BANDS_N],
+            active_band_mask: 0,
             max_gains,
             ref_volume_db: REFERENCE_VOLUME_DB_DEFAULT, // Reference: ~50% perceived loudness
             transition_db: TRANSITION_DB_DEFAULT, // Compensation starts below -15 dB, max at -40 dB
@@ -576,6 +579,15 @@ impl DynamicLoudness {
         }
         self.last_applied_gains[band] = gain_db;
         self.active_bands[band] = should_be_active;
+        if should_be_active {
+            self.active_band_mask |= 1 << band;
+        } else {
+            self.active_band_mask &= !(1 << band);
+        }
+        debug_assert_eq!(
+            self.active_bands[band],
+            self.active_band_mask & (1 << band) != 0
+        );
     }
 
     fn refresh_smoother_targets(&mut self) {
@@ -751,6 +763,7 @@ impl DynamicLoudness {
                 smoother.reset();
             }
             self.active_bands = [false; LOUDNESS_BANDS_N];
+            self.active_band_mask = 0;
             self.last_applied_gains = [f64::NAN; LOUDNESS_BANDS_N];
             // Snap the pre-gain out rather than ramping it. A ramp needs frames
             // to run in, and a disabled stage gets none: callers stop handing it
@@ -789,6 +802,7 @@ impl DynamicLoudness {
             // its preserved current smoother gain before the next frame.
             self.last_applied_gains = [f64::NAN; LOUDNESS_BANDS_N];
             self.active_bands = [false; LOUDNESS_BANDS_N];
+            self.active_band_mask = 0;
             for band in 0..LOUDNESS_BANDS_N {
                 self.apply_band_gain_if_changed(band, self.smoothers[band].current);
             }
@@ -855,11 +869,7 @@ impl DynamicLoudness {
         Ok(())
     }
 
-    /// Internal: apply pre-gain and active-band filtering to `[start_frame, end_frame)`.
-    ///
-    /// When no band is active the band loop is skipped, so this reduces to
-    /// applying pre-gain only. `pre_gain` is the smoothed value for this chunk,
-    /// held constant across it exactly as the band coefficients are.
+    /// Apply pre-gain and active-band filtering to `[start_frame, end_frame)`.
     fn process_samples_range(
         &mut self,
         buffer: &mut [f64],
@@ -867,19 +877,50 @@ impl DynamicLoudness {
         end_frame: usize,
         pre_gain: f64,
     ) {
-        for frame in start_frame..end_frame {
-            for ch in 0..self.channels {
-                let idx = frame * self.channels + ch;
-                let mut sample = buffer[idx] * pre_gain;
+        let active_mask = self.active_band_mask;
+        let start = start_frame * self.channels;
+        let end = end_frame * self.channels;
 
-                let ch_filters = &mut self.filters[ch];
-                for (band, filter) in ch_filters.iter_mut().enumerate() {
+        if active_mask == 0 {
+            for sample in &mut buffer[start..end] {
+                *sample *= pre_gain;
+            }
+            return;
+        }
+
+        for frame in start_frame..end_frame {
+            for channel in 0..self.channels {
+                let index = frame * self.channels + channel;
+                let mut sample = buffer[index] * pre_gain;
+                let channel_filters = &mut self.filters[channel];
+                for (band, filter) in channel_filters.iter_mut().enumerate() {
                     if self.active_bands[band] {
                         sample = filter.process(sample);
                     }
                 }
+                buffer[index] = sample;
+            }
+        }
+    }
 
-                buffer[idx] = sample;
+    #[cfg(test)]
+    fn process_samples_range_reference_for_test(
+        &mut self,
+        buffer: &mut [f64],
+        start_frame: usize,
+        end_frame: usize,
+        pre_gain: f64,
+    ) {
+        for frame in start_frame..end_frame {
+            for channel in 0..self.channels {
+                let index = frame * self.channels + channel;
+                let mut sample = buffer[index] * pre_gain;
+                for (band, filter) in self.filters[channel].iter_mut().enumerate() {
+                    if self.active_bands[band] {
+                        sample = filter.process(sample);
+                    }
+                }
+                buffer[index] = sample;
             }
         }
     }
@@ -897,6 +938,7 @@ impl DynamicLoudness {
         self.current_loudness_factor = 0.0;
         self.last_applied_gains = [f64::NAN; LOUDNESS_BANDS_N];
         self.active_bands = [false; LOUDNESS_BANDS_N];
+        self.active_band_mask = 0;
         // Settle, don't zero: a reset stage is at its steady state, and the next
         // buffer must not fade the headroom in from unity. Band smoothers reset
         // to 0.0 because that *is* their steady state at loudness factor 0.

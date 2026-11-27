@@ -9,6 +9,7 @@ struct DynamicLoudnessState {
     pre_gain_smoother_state: (u64, u64, u64, usize),
     last_applied_gains: [u64; LOUDNESS_BANDS_N],
     active_bands: [bool; LOUDNESS_BANDS_N],
+    active_band_mask: u8,
     loudness_factor: u64,
     sample_rate: u64,
 }
@@ -41,8 +42,31 @@ fn dynamic_loudness_state(processor: &DynamicLoudness) -> DynamicLoudnessState {
         ),
         last_applied_gains: processor.last_applied_gains.map(f64::to_bits),
         active_bands: processor.active_bands,
+        active_band_mask: processor.active_band_mask,
         loudness_factor: processor.current_loudness_factor.to_bits(),
         sample_rate: processor.sample_rate.to_bits(),
+    }
+}
+
+fn process_with_reference_kernel(processor: &mut DynamicLoudness, buffer: &mut [f64]) {
+    processor
+        .pre_gain_smoother
+        .set_target(processor.pre_gain_target());
+    let frames = buffer.len() / processor.channels;
+    for chunk_start in (0..frames).step_by(BLOCK_SIZE) {
+        let chunk_end = (chunk_start + BLOCK_SIZE).min(frames);
+        let chunk_frames = chunk_end - chunk_start;
+        for band in 0..processor.smoothers.len() {
+            let gain = processor.smoothers[band].next_block(chunk_frames);
+            processor.apply_band_gain_if_changed(band, gain);
+        }
+        let pre_gain = processor.pre_gain_smoother.next_block(chunk_frames);
+        processor.process_samples_range_reference_for_test(
+            buffer,
+            chunk_start,
+            chunk_end,
+            pre_gain,
+        );
     }
 }
 
@@ -898,4 +922,145 @@ fn pre_gain_ramp_is_allocation_free() {
             dl.process_validated(&mut buffer);
         }
     });
+}
+
+#[test]
+fn active_mask_path_matches_scalar_recurrence_bit_exactly() {
+    let make = || {
+        let mut processor = DynamicLoudness::new_validated(2, 48_000.0);
+        processor.set_strength(0.82);
+        processor.set_volume_db(-40.0);
+        processor.set_pre_gain_db(-1.5);
+        processor
+    };
+    let mut optimized = make();
+    let mut reference = make();
+
+    let mut max_output_error: f64 = 0.0;
+    for block in 0..64 {
+        if block == 20 {
+            optimized.set_volume_db(0.0);
+            reference.set_volume_db(0.0);
+        } else if block == 36 {
+            optimized.set_volume_db(-40.0);
+            reference.set_volume_db(-40.0);
+        } else if block == 48 {
+            optimized.set_strength(0.35);
+            reference.set_strength(0.35);
+        }
+
+        let frames = [64, 128, 257][block % 3];
+        let mut optimized_buffer: Vec<f64> = (0..frames * 2)
+            .map(|index| {
+                let phase = (block * frames * 2 + index) as f64;
+                0.31 * (phase * 0.019).sin() + 0.07 * (phase * 0.137).cos()
+            })
+            .collect();
+        let mut reference_buffer = optimized_buffer.clone();
+
+        optimized.process_validated(&mut optimized_buffer);
+        process_with_reference_kernel(&mut reference, &mut reference_buffer);
+
+        for (&actual, &expected) in optimized_buffer.iter().zip(&reference_buffer) {
+            max_output_error = max_output_error.max((actual - expected).abs());
+        }
+    }
+
+    assert_eq!(
+        max_output_error, 0.0,
+        "max_output_error={max_output_error:.3e}"
+    );
+    assert_eq!(
+        dynamic_loudness_state(&optimized),
+        dynamic_loudness_state(&reference)
+    );
+    assert_eq!(optimized.active_bands, reference.active_bands);
+    assert_eq!(
+        optimized.last_applied_gains.map(f64::to_bits),
+        reference.last_applied_gains.map(f64::to_bits)
+    );
+    assert_eq!(
+        optimized
+            .smoothers
+            .iter()
+            .map(|s| s.current.to_bits())
+            .collect::<Vec<_>>(),
+        reference
+            .smoothers
+            .iter()
+            .map(|s| s.current.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    for filter in optimized.filters.iter_mut().flatten() {
+        filter.reset();
+    }
+    for filter in reference.filters.iter_mut().flatten() {
+        filter.reset();
+    }
+
+    let mut exceptional = [-0.0, 0.25, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.4];
+    let mut exceptional_reference = exceptional;
+    optimized.process_validated(&mut exceptional);
+    process_with_reference_kernel(&mut reference, &mut exceptional_reference);
+    for (&actual, &expected) in exceptional.iter().zip(&exceptional_reference) {
+        assert_eq!(actual.is_nan(), expected.is_nan());
+        assert_eq!(actual.is_infinite(), expected.is_infinite());
+        if actual.is_finite() && expected.is_finite() {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    optimized.reset();
+    reference.reset();
+    let mut after_reset = vec![0.23; BLOCK_SIZE * 2];
+    let mut after_reset_reference = after_reset.clone();
+    optimized.process_validated(&mut after_reset);
+    process_with_reference_kernel(&mut reference, &mut after_reset_reference);
+    assert_eq!(after_reset, after_reset_reference);
+}
+
+#[test]
+fn active_mask_path_matches_original_for_mono_and_multichannel() {
+    for channels in [1, 6] {
+        let make = || {
+            let mut processor = DynamicLoudness::new_validated(channels, 48_000.0);
+            processor.set_strength(0.76);
+            processor.set_volume_db(-40.0);
+            processor
+        };
+        let mut optimized = make();
+        let mut reference = make();
+
+        for block in 0..40 {
+            if block == 14 {
+                optimized.set_volume_db(-6.0);
+                reference.set_volume_db(-6.0);
+            } else if block == 26 {
+                optimized.set_volume_db(-40.0);
+                reference.set_volume_db(-40.0);
+            }
+
+            let frames = 128;
+            let mut optimized_buffer: Vec<f64> = (0..frames * channels)
+                .map(|index| {
+                    let phase = (block * frames * channels + index) as f64;
+                    0.28 * (phase * 0.017).sin() + 0.09 * (phase * 0.113).cos()
+                })
+                .collect();
+            let mut reference_buffer = optimized_buffer.clone();
+            optimized.process_validated(&mut optimized_buffer);
+            process_with_reference_kernel(&mut reference, &mut reference_buffer);
+
+            assert_eq!(
+                optimized_buffer, reference_buffer,
+                "channels={channels}, block={block}"
+            );
+            assert_eq!(
+                dynamic_loudness_state(&optimized),
+                dynamic_loudness_state(&reference),
+                "channels={channels}, block={block}"
+            );
+        }
+    }
 }
