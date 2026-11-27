@@ -138,6 +138,9 @@ impl SaturationQuality {
 struct OversamplingChannelState {
     previous_input: f64,
     initialized: bool,
+    /// Number of oversampled taps remaining before `filter_history` is
+    /// guaranteed to contain only `+0.0`.
+    nonzero_history_remaining: u8,
     filter_history: [f64; OVERSAMPLING_MAX_FILTER_TAPS * 2],
     /// Start of the contiguous newest-to-oldest window for the active filter.
     filter_index: usize,
@@ -148,6 +151,7 @@ impl Default for OversamplingChannelState {
         Self {
             previous_input: 0.0,
             initialized: false,
+            nonzero_history_remaining: 0,
             filter_history: [0.0; OVERSAMPLING_MAX_FILTER_TAPS * 2],
             filter_index: 0,
         }
@@ -158,6 +162,7 @@ impl OversamplingChannelState {
     fn reset(&mut self) {
         self.previous_input = 0.0;
         self.initialized = false;
+        self.nonzero_history_remaining = 0;
         self.filter_history.fill(0.0);
         self.filter_index = 0;
     }
@@ -165,6 +170,7 @@ impl OversamplingChannelState {
     fn initialize(&mut self, input: f64) {
         self.previous_input = input;
         self.initialized = true;
+        self.nonzero_history_remaining = 0;
         self.filter_history.fill(0.0);
         self.filter_index = 0;
     }
@@ -573,10 +579,15 @@ impl Saturation {
 
     #[inline]
     fn advance_source_history(&mut self) {
-        self.source_history_index =
-            (self.source_history_index + 1) % SATURATION_SOURCE_HISTORY_FRAMES;
-        self.source_history_len =
-            (self.source_history_len + 1).min(SATURATION_SOURCE_HISTORY_FRAMES);
+        let next_index = self.source_history_index + 1;
+        self.source_history_index = if next_index == SATURATION_SOURCE_HISTORY_FRAMES {
+            0
+        } else {
+            next_index
+        };
+        if self.source_history_len < SATURATION_SOURCE_HISTORY_FRAMES {
+            self.source_history_len += 1;
+        }
     }
 
     /// Rebuild only quality-dependent nonlinear state from recent source
@@ -980,6 +991,16 @@ impl Saturation {
         threshold: f64,
         drive_plus1: f64,
     ) -> f64 {
+        let safe_bound = threshold * 0.999_999_999_999;
+        if state.initialized
+            && state.nonzero_history_remaining == 0
+            && input.abs() <= safe_bound
+            && state.previous_input.abs() <= safe_bound
+        {
+            state.previous_input = input;
+            return 0.0;
+        }
+
         Self::advance_oversampled_state_fixed::<RATIO, TAPS>(
             state,
             input,
@@ -1004,12 +1025,21 @@ impl Saturation {
 
         let previous = state.previous_input;
         let delta = input - previous;
+        let mut any_nonzero = false;
         for phase in 1..=RATIO {
             let t = phase as f64 / RATIO as f64;
             let interpolated = previous + delta * t;
             let shaped =
                 Self::apply_thresholded_saturation(sat_type, interpolated, threshold, drive_plus1);
-            state.push(shaped - interpolated, TAPS);
+            let residual = shaped - interpolated;
+            any_nonzero |= residual != 0.0;
+            state.push(residual, TAPS);
+        }
+        if any_nonzero {
+            state.nonzero_history_remaining = TAPS as u8;
+        } else {
+            state.nonzero_history_remaining =
+                state.nonzero_history_remaining.saturating_sub(RATIO as u8);
         }
         state.previous_input = input;
     }
@@ -1031,16 +1061,26 @@ impl Saturation {
         let previous = state.previous_input;
         let delta = input - previous;
         let mut final_delta = 0.0;
+        let mut any_nonzero = false;
         for phase in 1..=ratio {
             let t = phase as f64 / ratio as f64;
             let interpolated = previous + delta * t;
             let shaped =
                 Self::apply_thresholded_saturation(sat_type, interpolated, threshold, drive_plus1);
             let nonlinear_delta = shaped - interpolated;
+            any_nonzero |= nonlinear_delta != 0.0;
             if filter.is_empty() {
                 final_delta = nonlinear_delta;
             } else {
                 state.push(nonlinear_delta, filter.len());
+            }
+        }
+        if !filter.is_empty() {
+            if any_nonzero {
+                state.nonzero_history_remaining = filter.len() as u8;
+            } else {
+                state.nonzero_history_remaining =
+                    state.nonzero_history_remaining.saturating_sub(ratio as u8);
             }
         }
         state.previous_input = input;

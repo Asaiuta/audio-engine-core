@@ -95,7 +95,12 @@ impl MonotonicMaxQueue {
 
         self.indices[self.tail] = frame_index;
         self.peaks[self.tail] = peak;
-        self.tail = (self.tail + 1) % self.indices.len();
+        let next_tail = self.tail + 1;
+        self.tail = if next_tail == self.indices.len() {
+            0
+        } else {
+            next_tail
+        };
         self.len += 1;
     }
 
@@ -108,19 +113,32 @@ impl MonotonicMaxQueue {
 
     #[inline]
     fn back_peak(&self) -> f64 {
-        let index = (self.tail + self.indices.len() - 1) % self.indices.len();
+        let index = if self.tail == 0 {
+            self.indices.len() - 1
+        } else {
+            self.tail - 1
+        };
         self.peaks[index]
     }
 
     #[inline]
     fn pop_front(&mut self) {
-        self.head = (self.head + 1) % self.indices.len();
+        let next_head = self.head + 1;
+        self.head = if next_head == self.indices.len() {
+            0
+        } else {
+            next_head
+        };
         self.len -= 1;
     }
 
     #[inline]
     fn pop_back(&mut self) {
-        self.tail = (self.tail + self.indices.len() - 1) % self.indices.len();
+        self.tail = if self.tail == 0 {
+            self.indices.len() - 1
+        } else {
+            self.tail - 1
+        };
         self.len -= 1;
     }
 }
@@ -414,16 +432,23 @@ impl PeakLimiter {
     }
 
     pub(crate) fn process_validated(&mut self, samples: &mut [f64]) {
-        let total_samples = samples.len();
-        let frames = total_samples / self.channels;
+        let frames = samples.len() / self.channels;
         if frames == 0 {
             return;
         }
 
-        let fir = match self.mode {
-            LimiterMode::TruePeak => Some(true_peak_fir()),
-            LimiterMode::SamplePeak => None,
-        };
+        match self.mode {
+            LimiterMode::TruePeak => self.process_frames::<true>(samples, frames),
+            LimiterMode::SamplePeak => self.process_frames::<false>(samples, frames),
+        }
+    }
+
+    #[inline]
+    fn process_frames<const TRUE_PEAK: bool>(&mut self, samples: &mut [f64], frames: usize) {
+        let fir = TRUE_PEAK.then(true_peak_fir);
+        let channels = self.channels;
+        let delay_frames = self.delay_frames;
+        let release_one_minus_coeff = 1.0 - self.release_coeff;
 
         for frame in 0..frames {
             // Step 1: Read peak across the look-ahead window. Query before
@@ -452,8 +477,7 @@ impl PeakLimiter {
             } else {
                 // Release: smooth recovery
                 self.attack_step = 0.0;
-                self.gain_reduction =
-                    self.gain_reduction + (1.0 - self.gain_reduction) * (1.0 - self.release_coeff);
+                self.gain_reduction += (1.0 - self.gain_reduction) * release_one_minus_coeff;
                 // Ensure we don't exceed target
                 self.gain_reduction = self.gain_reduction.min(target_gain);
             }
@@ -462,32 +486,32 @@ impl PeakLimiter {
             // The per-frame control peak is either the sample peak across
             // channels or the max intersample peak from the FIR detectors.
             let mut frame_peak = 0.0_f64;
-            for ch in 0..self.channels {
-                let input_idx = frame * self.channels + ch;
-                let buffer_idx = self.write_pos * self.channels + ch;
+            let frame_base = frame * channels;
+            let buffer_base = self.write_pos * channels;
+            for ch in 0..channels {
+                let input_idx = frame_base + ch;
+                let buffer_idx = buffer_base + ch;
                 let input = samples[input_idx];
 
-                frame_peak = match fir {
-                    Some(fir) => {
-                        frame_peak.max(self.true_peak_detectors[ch].intersample_peak(input, fir))
-                    }
-                    None => frame_peak.max(input.abs()),
+                frame_peak = if let Some(fir) = fir {
+                    frame_peak.max(self.true_peak_detectors[ch].intersample_peak(input, fir))
+                } else {
+                    frame_peak.max(input.abs())
                 };
 
-                // Get delayed sample
                 let delayed = self.delay_buffer[buffer_idx];
-
-                // Store new sample in buffer
                 self.delay_buffer[buffer_idx] = input;
-
-                // Output delayed sample with gain reduction
                 samples[input_idx] = delayed * self.gain_reduction;
             }
 
             self.push_frame_peak(frame_peak);
 
-            // Advance write position
-            self.write_pos = (self.write_pos + 1) % self.delay_frames;
+            let next_write_pos = self.write_pos + 1;
+            self.write_pos = if next_write_pos == delay_frames {
+                0
+            } else {
+                next_write_pos
+            };
         }
     }
 

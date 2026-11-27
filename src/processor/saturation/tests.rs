@@ -978,3 +978,54 @@ fn mirrored_fir_history_matches_legacy_circular_reference_bit_for_bit() {
     assert_mirrored_history_matches_legacy::<17>(&OVERSAMPLING_2X_FILTER);
     assert_mirrored_history_matches_legacy::<OVERSAMPLING_MAX_FILTER_TAPS>(&OVERSAMPLING_4X_FILTER);
 }
+
+fn assert_skip_matches_unskipped<const RATIO: usize, const TAPS: usize>(filter: &[f64; TAPS]) {
+    let threshold = 0.75;
+    let drive_plus1 = 1.85;
+    let mut inputs = Vec::new();
+    inputs.extend((0..32).map(|i| (i as f64 * 0.13).sin() * 0.4));
+    inputs.extend([-0.0, 0.749, -0.749, 0.95, -1.1, 0.82, 0.3, -0.2]);
+    inputs.extend((0..48).map(|i| (i as f64 * 0.19).cos() * 0.5));
+    inputs.extend([f64::NAN, 0.1, -0.1]);
+    inputs.extend((0..48).map(|i| (i as f64 * 0.11).sin() * 0.3));
+    inputs.push(-0.0);
+
+    for sat_type in [
+        SaturationType::Tape,
+        SaturationType::Tube,
+        SaturationType::Transistor,
+    ] {
+        let mut skipped = OversamplingChannelState::default();
+        let mut unskipped = OversamplingChannelState::default();
+
+        for &input in &inputs {
+            let actual = Saturation::process_oversampled_delta_fixed::<RATIO, TAPS>(
+                &mut skipped,
+                input,
+                filter,
+                sat_type,
+                threshold,
+                drive_plus1,
+            );
+            Saturation::advance_oversampled_state_fixed::<RATIO, TAPS>(
+                &mut unskipped,
+                input,
+                sat_type,
+                threshold,
+                drive_plus1,
+            );
+            let expected = unskipped.evaluate(filter);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "ratio={RATIO} taps={TAPS} sat_type={sat_type:?} input={input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn oversampled_zero_residual_skip_matches_unskipped_reference_bit_for_bit() {
+    assert_skip_matches_unskipped::<2, 17>(&OVERSAMPLING_2X_FILTER);
+    assert_skip_matches_unskipped::<4, OVERSAMPLING_MAX_FILTER_TAPS>(&OVERSAMPLING_4X_FILTER);
+}
