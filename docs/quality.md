@@ -1238,6 +1238,43 @@ calls fell by two for adaptive instances and one for regular overlap-save. The
 callback timing trials did not show a consistent direction, so the demonstrated
 benefit is memory reduction rather than a claimed speedup.
 
+A follow-up pass targeting medium/long IRs, spectrum analysis, and callback DSP
+without altering audio quality measured the following improvements against
+clean `8e92742` on `12th Gen Intel(R) Core(TM) i5-12500H` (Windows MSVC,
+rustc 1.93.1, pinned to P-core 2 with High priority):
+
+- **Partitioned convolver plan/workspace sharing and AVX2+FMA spectral
+  kernels**: `PartitionedConvolver` shares FFT plans and `OverlapSaveWorkspace`
+  with its head engine and reuses setup scratch across tail partitions;
+  `audio_lifecycle_memory_perf --quick` (8,192 stereo taps) measured setup
+  allocations falling from `74` to `40`, setup peak from `788,384` to
+  `689,920` bytes (`-98,464` B), retained Rust heap from `772,096` to
+  `689,920` bytes (`-82,176` B), and setup median from `676.9` to `509.8` μs.
+  With runtime-detected AVX2+FMA `_mm256_fmaddsub_pd` spectral kernels,
+  interleaved ABBA `audio_convolver_perf --quick --pinned` runs improved
+  steady-state throughput by `-25.2%` to `-44.2%` across `8,192`–`65,536` taps
+  and `-8.8%` to `-14.7%` at `2,047`/`4,096` taps (`ir_frames=2047`
+  `14.04/14.92 -> 11.97/12.80` ns/sample; `ir_frames=32768`
+  `78.09/121.42 -> 58.54/67.81` ns/sample; `ir_frames=65536`
+  `99.68/152.80 -> 68.42/110.17` ns/sample for 2/6 channels).
+- **Multi-resolution `SpectrumAnalyzer` window/scratch sharing and precomputed
+  tilt**: Sharing one `Arc<[f64]>` window, one `window_power_mean`, and one
+  analyzer-owned FFT input/spectrum/scratch and magnitude buffer set across
+  tiers reduced 48 kHz / 128-bin setup live Rust heap from `595,680` to
+  `365,992` bytes (`-229,688` B, `-38.6%`; peak `596,008 -> 366,320` B;
+  allocations `178 -> 171`) with bit-identical output, and improved
+  `audio_component_perf --quick --pinned` multi-resolution `push` from
+  `29.14` to `23.89` ns/input-sample (`-18.0%`).
+- **Bit-exact oversampled `Saturation` zero-residual skip and `PeakLimiter`
+  branch-wrap indexing**: Tracking drained FIR history allows sub-threshold
+  oversampled frames to skip redundant waveshaper and FIR work bit-identically.
+  Paired `audio_callback_chain_perf` full runs (9 trials × 7,500 iterations,
+  P-core 2) improved `active_dsp_no_convolver` by `-22.0%` to `-35.6%`
+  (`95.77 -> 74.75` ns/sample at 512 frames), `active_dsp_with_convolver` by
+  `-13.5%` to `-26.2%` (`115.19 -> 87.10` ns/sample at 512 frames), and
+  `isolated_saturation_4x` by `-9.1%` to `-31.6%`, passing all 8 acceptance
+  gates.
+
 | Report | Data |
 | --- | --- |
 | Adaptive shared-workspace memory comparison | [`convolver-adaptive-shared-workspace-memory-2026-11-27.csv`](data/convolver-adaptive-shared-workspace-memory-2026-11-27.csv) |
