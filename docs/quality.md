@@ -568,6 +568,25 @@ Saturation leads because `Oversampled4x` runs the waveshaper at 4x rate behind a
 The absolute numbers stay far from the deadline: the full chain uses 0.47% of the
 10,666 μs budget at 512 frames.
 
+**4x symmetric FIR update (2026-11-28).** The 33-tap decimator now folds its
+near-symmetric coefficient pairs into four independent accumulators. The 2x
+path and saturation transfer remain unchanged. On the same Windows x86_64
+Intel Core i5-12500H with `rustc 1.99.1`, the full 7,500-iteration × 9-trial
+callback comparison reduced isolated 4x median cost by 32.9%, 33.2%, 24.6%, and
+16.8% at 64/128/256/512 frames. At 512 frames, the active chain median changed
+from 121.29 to 99.88 ns/sample without convolution and from 141.07 to 133.83
+ns/sample with convolution. The corresponding p95 deadline utilization did not
+regress. The enforced quality probe remained 50/50, with alias reduction at
+16.3236 dB and wanted-fundamental delta at +0.3512 dB, unchanged from the
+pre-fold report within measurement precision. Raw same-host reports are in
+`.trellis/tasks/11-27-saturation-symmetric-fir-optimization/research/`.
+
+A user-authorized [7/6] Padé approximation for the 4x Tube `tanh` path passed
+all 50 quality gates, with no material change to alias reduction or fundamental
+response. Its full callback run failed the required isolated improvements at
+three of four frame sizes and active-chain limits, so the exact `tanh` path was
+retained. The measurements are recorded alongside the FIR experiment.
+
 ### Resampling
 
 Streaming cost (512-frame stereo buffers); the two project backends come from

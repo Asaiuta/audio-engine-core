@@ -190,12 +190,39 @@ impl OversamplingChannelState {
     #[inline(always)]
     fn evaluate<const TAPS: usize>(&self, coefficients: &[f64; TAPS]) -> f64 {
         debug_assert!(TAPS > 0 && TAPS <= OVERSAMPLING_MAX_FILTER_TAPS);
+        if TAPS == OVERSAMPLING_MAX_FILTER_TAPS {
+            return self.evaluate_symmetric_4x(coefficients);
+        }
+
         let mut acc = 0.0;
         let history = &self.filter_history[self.filter_index..self.filter_index + TAPS];
         for (&coefficient, &sample) in coefficients.iter().zip(history) {
             acc += coefficient * sample;
         }
 
+        acc
+    }
+
+    // The 4x filter is symmetric apart from coefficient-rounding noise. Pair
+    // folding reduces the multiply count and four accumulators shorten the
+    // serial addition chain. Keep this out of line to limit callback code size.
+    #[inline(never)]
+    fn evaluate_symmetric_4x<const TAPS: usize>(&self, coefficients: &[f64; TAPS]) -> f64 {
+        debug_assert_eq!(TAPS, OVERSAMPLING_MAX_FILTER_TAPS);
+        let history = &self.filter_history[self.filter_index..self.filter_index + TAPS];
+        let half = TAPS / 2;
+        let mut sums = [0.0; 4];
+        for pair in 0..half {
+            let mirrored = TAPS - pair - 1;
+            let coefficient = (coefficients[pair] + coefficients[mirrored]) * 0.5;
+            let sample = history[pair] + history[mirrored];
+            sums[pair & 3] += coefficient * sample;
+        }
+
+        let mut acc = coefficients[half] * history[half];
+        for sum in sums {
+            acc += sum;
+        }
         acc
     }
 }

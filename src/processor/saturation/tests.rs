@@ -916,11 +916,21 @@ fn assert_fixed_oversampling_matches_dynamic<const RATIO: usize, const TAPS: usi
                 &mut fixed, input, sat_type, 0.3, 1.92,
             );
 
-            assert_eq!(
-                fixed.evaluate(filter).to_bits(),
-                dynamic.evaluate(filter).to_bits(),
-                "ratio={RATIO} taps={TAPS} type={sat_type:?} input={input}"
-            );
+            let fixed_output = fixed.evaluate(filter);
+            let dynamic_output = dynamic.evaluate(filter);
+            if TAPS == OVERSAMPLING_MAX_FILTER_TAPS {
+                let absolute_error = (fixed_output - dynamic_output).abs();
+                assert!(
+                    absolute_error <= 1.0e-14,
+                    "4x FIR error {absolute_error:e} exceeded 1e-14 for {sat_type:?}"
+                );
+            } else {
+                assert_eq!(
+                    fixed_output.to_bits(),
+                    dynamic_output.to_bits(),
+                    "ratio={RATIO} taps={TAPS} type={sat_type:?} input={input}"
+                );
+            }
             assert_eq!(
                 fixed.previous_input.to_bits(),
                 dynamic.previous_input.to_bits()
@@ -932,7 +942,7 @@ fn assert_fixed_oversampling_matches_dynamic<const RATIO: usize, const TAPS: usi
 }
 
 #[test]
-fn fixed_oversampling_kernels_match_dynamic_reference_bit_for_bit() {
+fn fixed_oversampling_kernels_match_the_dynamic_reference() {
     assert_fixed_oversampling_matches_dynamic::<2, 17>(&OVERSAMPLING_2X_FILTER);
     assert_fixed_oversampling_matches_dynamic::<4, OVERSAMPLING_MAX_FILTER_TAPS>(
         &OVERSAMPLING_4X_FILTER,
@@ -947,34 +957,51 @@ fn assert_mirrored_history_matches_legacy<const TAPS: usize>(coefficients: &[f64
         let sample = ((step * 17 % 41) as f64 - 20.0) / 19.0;
         mirrored.push(sample, TAPS);
         legacy.push(sample, TAPS);
-        assert_eq!(
-            mirrored.evaluate(coefficients).to_bits(),
-            legacy.evaluate(coefficients).to_bits(),
-            "tap count={TAPS} step={step}"
+        assert_fir_evaluation_matches_reference::<TAPS>(
+            mirrored.evaluate(coefficients),
+            legacy.evaluate(coefficients),
+            &format!("tap count={TAPS} step={step}"),
         );
     }
 
     mirrored.reset();
     legacy.reset();
     mirrored.initialize(0.125);
-    assert_eq!(
-        mirrored.evaluate(coefficients).to_bits(),
-        legacy.evaluate(coefficients).to_bits()
+    assert_fir_evaluation_matches_reference::<TAPS>(
+        mirrored.evaluate(coefficients),
+        legacy.evaluate(coefficients),
+        "after reset and initialization",
     );
     for step in 0..(TAPS * 2 + 1) {
         let sample = ((step * 29 % 37) as f64 - 18.0) / 23.0;
         mirrored.push(sample, TAPS);
         legacy.push(sample, TAPS);
-        assert_eq!(
-            mirrored.evaluate(coefficients).to_bits(),
-            legacy.evaluate(coefficients).to_bits(),
-            "tap count={TAPS} post-reset step={step}"
+        assert_fir_evaluation_matches_reference::<TAPS>(
+            mirrored.evaluate(coefficients),
+            legacy.evaluate(coefficients),
+            &format!("tap count={TAPS} post-reset step={step}"),
         );
     }
 }
 
+fn assert_fir_evaluation_matches_reference<const TAPS: usize>(
+    actual: f64,
+    expected: f64,
+    context: &str,
+) {
+    if TAPS == OVERSAMPLING_MAX_FILTER_TAPS {
+        let absolute_error = (actual - expected).abs();
+        assert!(
+            absolute_error <= 1.0e-14,
+            "{context}: folded FIR absolute error {absolute_error:e} exceeds 1e-14"
+        );
+    } else {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{context}");
+    }
+}
+
 #[test]
-fn mirrored_fir_history_matches_legacy_circular_reference_bit_for_bit() {
+fn mirrored_fir_history_matches_legacy_circular_reference_with_bounded_error() {
     assert_mirrored_history_matches_legacy::<17>(&OVERSAMPLING_2X_FILTER);
     assert_mirrored_history_matches_legacy::<OVERSAMPLING_MAX_FILTER_TAPS>(&OVERSAMPLING_4X_FILTER);
 }
