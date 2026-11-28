@@ -21,7 +21,15 @@ static TRUE_PEAK_FIR: OnceLock<TruePeakFir> = OnceLock::new();
 pub(crate) struct TruePeakFir {
     sample_phase_coeff: f64,
     inter_sample_coeffs: [[f64; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+    inter_sample_coeffs_by_tap: [[f64; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+    inter_sample_kernel: InterSampleKernel,
 }
+
+type InterSampleKernel = fn(
+    &[f64],
+    &[[f64; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+    &[[f64; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+) -> [f64; 3];
 
 /// EBU R128 loudness meter using the ebur128 crate
 /// Measures integrated, short-term, momentary loudness and loudness range
@@ -312,9 +320,11 @@ impl TruePeakDetector {
 
         let dot_base = self.write_pos + TRUE_PEAK_DELAY - 11;
         let history = &self.history[dot_base..dot_base + TRUE_PEAK_INTER_SAMPLE_TAPS];
-        let phase1 = dot12_contiguous(history, &fir.inter_sample_coeffs[0]);
-        let phase2 = dot12_contiguous(history, &fir.inter_sample_coeffs[1]);
-        let phase3 = dot12_contiguous(history, &fir.inter_sample_coeffs[2]);
+        let [phase1, phase2, phase3] = (fir.inter_sample_kernel)(
+            history,
+            &fir.inter_sample_coeffs,
+            &fir.inter_sample_coeffs_by_tap,
+        );
 
         self.write_pos += 1;
         if self.write_pos == TRUE_PEAK_DELAY {
@@ -374,6 +384,8 @@ fn generate_true_peak_fir() -> TruePeakFir {
     let mut fir = TruePeakFir {
         sample_phase_coeff: 0.0,
         inter_sample_coeffs: [[0.0; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+        inter_sample_coeffs_by_tap: [[0.0; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+        inter_sample_kernel: inter_sample_phases_scalar,
     };
     let center = (TRUE_PEAK_FIR_TAPS as f64 - 1.0) * 0.5;
 
@@ -391,12 +403,75 @@ fn generate_true_peak_fir() -> TruePeakFir {
             if phase == 0 {
                 fir.sample_phase_coeff = coeff;
             } else {
-                fir.inter_sample_coeffs[phase - 1][tap_index / TRUE_PEAK_PHASES] = coeff;
+                let phase_tap = tap_index / TRUE_PEAK_PHASES;
+                fir.inter_sample_coeffs[phase - 1][phase_tap] = coeff;
+                fir.inter_sample_coeffs_by_tap[phase_tap][phase - 1] = coeff;
             }
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            fir.inter_sample_kernel = inter_sample_phases_avx2;
+        }
+    }
+
     fir
+}
+
+fn inter_sample_phases_scalar(
+    history: &[f64],
+    phase_coeffs: &[[f64; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+    _coeffs: &[[f64; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+) -> [f64; 3] {
+    [
+        dot12_contiguous(history, &phase_coeffs[0]),
+        dot12_contiguous(history, &phase_coeffs[1]),
+        dot12_contiguous(history, &phase_coeffs[2]),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+fn inter_sample_phases_avx2(
+    history: &[f64],
+    phase_coeffs: &[[f64; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+    coeffs: &[[f64; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+) -> [f64; 3] {
+    // The FIR is initialized before processing. This pointer is installed only
+    // after the matching runtime feature check in `generate_true_peak_fir`.
+    unsafe { inter_sample_phases_avx2_impl(history, phase_coeffs, coeffs) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn inter_sample_phases_avx2_impl(
+    history: &[f64],
+    _phase_coeffs: &[[f64; TRUE_PEAK_INTER_SAMPLE_TAPS]; TRUE_PEAK_PHASES - 1],
+    coeffs: &[[f64; 4]; TRUE_PEAK_INTER_SAMPLE_TAPS],
+) -> [f64; 3] {
+    use std::arch::x86_64::{
+        __m256d, _mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_storeu_pd,
+    };
+
+    let mut accumulators: [__m256d; 4] = [_mm256_setzero_pd(); 4];
+    for block in 0..3 {
+        let tap = block * 4;
+        for lane in 0..4 {
+            let sample = _mm256_set1_pd(history[TRUE_PEAK_INTER_SAMPLE_TAPS - 1 - tap - lane]);
+            let coefficient = _mm256_loadu_pd(coeffs[tap + lane].as_ptr());
+            accumulators[lane] = _mm256_fmadd_pd(sample, coefficient, accumulators[lane]);
+        }
+    }
+
+    let first_pair = _mm256_add_pd(accumulators[0], accumulators[1]);
+    let second_pair = _mm256_add_pd(accumulators[2], accumulators[3]);
+    let phases = _mm256_add_pd(first_pair, second_pair);
+    let mut output = [0.0; 4];
+    _mm256_storeu_pd(output.as_mut_ptr(), phases);
+    [output[0], output[1], output[2]]
 }
 
 #[inline]
@@ -725,8 +800,274 @@ mod tests {
             for tap in 0..TRUE_PEAK_INTER_SAMPLE_TAPS {
                 assert!(fir.inter_sample_coeffs[phase][tap].is_finite());
                 assert!(fir.inter_sample_coeffs[phase][tap].abs() > 1.0e-12);
+                assert_eq!(
+                    fir.inter_sample_coeffs_by_tap[tap][phase].to_bits(),
+                    fir.inter_sample_coeffs[phase][tap].to_bits()
+                );
             }
         }
+    }
+
+    fn scalar_inter_sample_peak(
+        detector: &mut TruePeakDetector,
+        sample: f64,
+        fir: &TruePeakFir,
+    ) -> ([f64; 3], f64) {
+        detector.history[detector.write_pos] = sample;
+        detector.history[detector.write_pos + TRUE_PEAK_DELAY] = sample;
+        let dot_base = detector.write_pos + TRUE_PEAK_DELAY - 11;
+        let history = &detector.history[dot_base..dot_base + TRUE_PEAK_INTER_SAMPLE_TAPS];
+        let phases = [
+            dot12_contiguous(history, &fir.inter_sample_coeffs[0]),
+            dot12_contiguous(history, &fir.inter_sample_coeffs[1]),
+            dot12_contiguous(history, &fir.inter_sample_coeffs[2]),
+        ];
+
+        detector.write_pos += 1;
+        if detector.write_pos == TRUE_PEAK_DELAY {
+            detector.write_pos = 0;
+        }
+
+        let peak = sample
+            .abs()
+            .max(phases[0].abs())
+            .max(phases[1].abs())
+            .max(phases[2].abs());
+        detector.max_true_peak = detector.max_true_peak.max(peak);
+        (phases, peak)
+    }
+
+    #[test]
+    fn true_peak_parallel_phase_kernel_stays_within_error_bounds() {
+        let fir = true_peak_fir();
+        let mut samples = Vec::new();
+
+        for impulse_index in 0..TRUE_PEAK_INTER_SAMPLE_TAPS {
+            let mut impulse = [0.0; TRUE_PEAK_HISTORY_LEN];
+            impulse[impulse_index] = if impulse_index % 2 == 0 { 1.0 } else { -1.0 };
+            samples.extend(impulse);
+        }
+
+        for normalized_frequency in [0.125, 0.25, 0.375, 0.45, 0.49] {
+            for phase in 0..32 {
+                let phase_offset = phase as f64 / 32.0;
+                for frame in 0..256 {
+                    let angle = std::f64::consts::TAU
+                        * (normalized_frequency * frame as f64 + phase_offset);
+                    samples.push(1.9 * angle.sin());
+                }
+            }
+        }
+
+        let mut random_state = 0x7f4a_7c15_u32;
+        for _ in 0..32_768 {
+            random_state = random_state
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let unit = f64::from(random_state) / f64::from(u32::MAX);
+            samples.push(unit.mul_add(4.0, -2.0));
+        }
+
+        let mut optimized = TruePeakDetector::new();
+        let mut reference = TruePeakDetector::new();
+        let mut max_phase_error: f64 = 0.0;
+        let mut max_peak_error: f64 = 0.0;
+
+        for &sample in &samples {
+            let dot_base = optimized.write_pos + TRUE_PEAK_DELAY - 11;
+            let actual_peak = optimized.intersample_peak(sample, fir);
+            let (expected_phases, expected_peak) =
+                scalar_inter_sample_peak(&mut reference, sample, fir);
+
+            let actual_history =
+                &optimized.history[dot_base..dot_base + TRUE_PEAK_INTER_SAMPLE_TAPS];
+            let actual_phases = (fir.inter_sample_kernel)(
+                actual_history,
+                &fir.inter_sample_coeffs,
+                &fir.inter_sample_coeffs_by_tap,
+            );
+            for (&actual, &expected) in actual_phases.iter().zip(&expected_phases) {
+                max_phase_error = max_phase_error.max((actual - expected).abs());
+            }
+
+            max_peak_error = max_peak_error.max((actual_peak - expected_peak).abs());
+            optimized.max_true_peak = optimized.max_true_peak.max(actual_peak);
+        }
+
+        assert!(
+            max_phase_error <= 2.0e-14,
+            "max_phase_error={max_phase_error:.3e}"
+        );
+        assert!(
+            max_peak_error <= 2.0e-14,
+            "max_peak_error={max_peak_error:.3e}"
+        );
+        assert!(
+            (optimized.max_true_peak_db() - reference.max_true_peak_db()).abs() <= 1.0e-9,
+            "optimized={} dBTP, reference={} dBTP",
+            optimized.max_true_peak_db(),
+            reference.max_true_peak_db()
+        );
+        assert_eq!(
+            optimized.history.map(f64::to_bits),
+            reference.history.map(f64::to_bits)
+        );
+        assert_eq!(optimized.write_pos, reference.write_pos);
+    }
+
+    #[test]
+    fn true_peak_parallel_phase_kernel_preserves_exceptional_input_behavior() {
+        let fir = true_peak_fir();
+        let samples = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            0.25,
+            -0.75,
+        ];
+        let mut optimized = TruePeakDetector::new();
+        let mut reference = TruePeakDetector::new();
+
+        for &sample in &samples {
+            let actual_peak = optimized.intersample_peak(sample, fir);
+            let (_, expected_peak) = scalar_inter_sample_peak(&mut reference, sample, fir);
+            assert_eq!(actual_peak.is_nan(), expected_peak.is_nan());
+            assert_eq!(actual_peak.is_infinite(), expected_peak.is_infinite());
+            if actual_peak.is_finite() {
+                assert_eq!(actual_peak.to_bits(), expected_peak.to_bits());
+            }
+            optimized.max_true_peak = optimized.max_true_peak.max(actual_peak);
+        }
+
+        assert_eq!(
+            optimized.max_true_peak.is_nan(),
+            reference.max_true_peak.is_nan()
+        );
+        assert_eq!(
+            optimized.max_true_peak.is_infinite(),
+            reference.max_true_peak.is_infinite()
+        );
+        assert_eq!(optimized.write_pos, reference.write_pos);
+    }
+
+    #[test]
+    fn true_peak_parallel_phase_kernel_matches_strided_chunks_after_reset() {
+        let fir = true_peak_fir();
+        let channels = 6;
+        let mut strided = (0..channels)
+            .map(|_| TruePeakDetector::new())
+            .collect::<Vec<_>>();
+        let mut optimized = (0..channels)
+            .map(|_| TruePeakDetector::new())
+            .collect::<Vec<_>>();
+        let mut reference = (0..channels)
+            .map(|_| TruePeakDetector::new())
+            .collect::<Vec<_>>();
+
+        let prelude = vec![0.75; 96 * channels];
+        for channel in 0..channels {
+            strided[channel].process_strided(&prelude, channel, channels);
+            for frame in 0..96 {
+                let sample = prelude[frame * channels + channel];
+                optimized[channel].process_sample(sample, fir);
+                scalar_inter_sample_peak(&mut reference[channel], sample, fir);
+            }
+            strided[channel].reset();
+            optimized[channel].reset();
+            reference[channel].reset();
+        }
+
+        let frames = 1_024;
+        let mut state = 0x54c3_2e19_u32;
+        let mut interleaved = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            for channel in 0..channels {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let random = f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0;
+                let tone = (frame as f64 * (channel + 1) as f64 * 0.013).sin();
+                interleaved.push(1.5 * random + 0.5 * tone);
+            }
+        }
+
+        let chunk_sizes = [1, 17, 64, 3, 127, 256];
+        let mut frame_offset = 0;
+        let mut chunk_index = 0;
+        let mut max_phase_error: f64 = 0.0;
+        let mut max_peak_error: f64 = 0.0;
+
+        while frame_offset < frames {
+            let chunk_frames =
+                chunk_sizes[chunk_index % chunk_sizes.len()].min(frames - frame_offset);
+            let start = frame_offset * channels;
+            let end = (frame_offset + chunk_frames) * channels;
+            let chunk = &interleaved[start..end];
+
+            for channel in 0..channels {
+                strided[channel].process_strided(chunk, channel, channels);
+                for frame in 0..chunk_frames {
+                    let sample = chunk[frame * channels + channel];
+                    let dot_base = optimized[channel].write_pos + TRUE_PEAK_DELAY - 11;
+                    let actual_peak = optimized[channel].intersample_peak(sample, fir);
+                    let (expected_phases, expected_peak) =
+                        scalar_inter_sample_peak(&mut reference[channel], sample, fir);
+                    let actual_history = &optimized[channel].history
+                        [dot_base..dot_base + TRUE_PEAK_INTER_SAMPLE_TAPS];
+                    let actual_phases = (fir.inter_sample_kernel)(
+                        actual_history,
+                        &fir.inter_sample_coeffs,
+                        &fir.inter_sample_coeffs_by_tap,
+                    );
+
+                    for (&actual, &expected) in actual_phases.iter().zip(&expected_phases) {
+                        max_phase_error = max_phase_error.max((actual - expected).abs());
+                    }
+                    max_peak_error = max_peak_error.max((actual_peak - expected_peak).abs());
+                    optimized[channel].max_true_peak =
+                        optimized[channel].max_true_peak.max(actual_peak);
+                }
+
+                max_peak_error = max_peak_error
+                    .max((strided[channel].max_true_peak - reference[channel].max_true_peak).abs());
+            }
+
+            frame_offset += chunk_frames;
+            chunk_index += 1;
+        }
+
+        assert!(
+            max_phase_error <= 2.0e-14,
+            "max_phase_error={max_phase_error:.3e}"
+        );
+        assert!(
+            max_peak_error <= 2.0e-14,
+            "max_peak_error={max_peak_error:.3e}"
+        );
+        for channel in 0..channels {
+            assert!(
+                (optimized[channel].max_true_peak_db() - reference[channel].max_true_peak_db())
+                    .abs()
+                    <= 1.0e-9,
+                "channel {channel}: optimized={} dBTP, reference={} dBTP",
+                optimized[channel].max_true_peak_db(),
+                reference[channel].max_true_peak_db()
+            );
+            assert_eq!(strided[channel].write_pos, reference[channel].write_pos);
+            assert_eq!(strided[channel].history, reference[channel].history);
+        }
+    }
+
+    #[test]
+    fn true_peak_detector_process_is_steady_state_no_alloc() {
+        let mut detector = TruePeakDetector::new();
+        let samples: Vec<f64> = (0..256).map(|index| (index as f64 * 0.071).sin()).collect();
+
+        assert_no_alloc::assert_no_alloc(|| {
+            for _ in 0..1_000 {
+                detector.process(&samples);
+            }
+        });
     }
 
     #[test]
