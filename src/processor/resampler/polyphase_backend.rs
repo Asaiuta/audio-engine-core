@@ -6,7 +6,9 @@
 //! kernel, and maximum phase is its time reversal. Coefficients are immutable
 //! after construction; processing uses only a bounded interleaved history ring.
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustfft::num_complex::Complex;
 
@@ -21,6 +23,145 @@ use crate::processor::fir_design::{minimum_phase_from_log_magnitude, FirFftPlans
 
 pub(super) const MAX_REDUCED_RATE: usize = 1_024;
 pub(super) const MAX_POLYPHASE_COEFFICIENTS: usize = 524_288;
+const MAX_MINIMUM_PHASE_CACHE_ENTRIES: usize = 16;
+const MAX_MINIMUM_PHASE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MinimumPhaseCacheKey {
+    up: usize,
+    down: usize,
+    quality: u8,
+}
+
+impl MinimumPhaseCacheKey {
+    fn from_rates(from_rate: u32, to_rate: u32, quality: ResampleQuality) -> Self {
+        let divisor = gcd(from_rate, to_rate);
+        let up = (to_rate / divisor) as usize;
+        let down = (from_rate / divisor) as usize;
+        let quality = match quality {
+            ResampleQuality::Low => 0,
+            ResampleQuality::Standard => 1,
+            ResampleQuality::High => 2,
+            ResampleQuality::UltraHigh => 3,
+        };
+        Self { up, down, quality }
+    }
+}
+
+struct MinimumPhaseCacheEntry {
+    key: MinimumPhaseCacheKey,
+    kernel: Arc<[f64]>,
+}
+
+struct MinimumPhaseKernelCache {
+    entries: VecDeque<MinimumPhaseCacheEntry>,
+    retained_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl MinimumPhaseKernelCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            retained_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: MinimumPhaseCacheKey) -> Option<Arc<[f64]>> {
+        let index = self.entries.iter().position(|entry| entry.key == key)?;
+        let entry = self.entries.remove(index)?;
+        let kernel = Arc::clone(&entry.kernel);
+        self.entries.push_back(entry);
+        Some(kernel)
+    }
+
+    fn insert_or_get(
+        &mut self,
+        key: MinimumPhaseCacheKey,
+        kernel: Arc<[f64]>,
+    ) -> (Arc<[f64]>, Vec<Arc<[f64]>>) {
+        if let Some(cached) = self.get(key) {
+            return (cached, vec![kernel]);
+        }
+
+        let bytes = kernel.len().saturating_mul(std::mem::size_of::<f64>());
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return (kernel, Vec::new());
+        }
+
+        let mut evicted = Vec::new();
+        while self.entries.len() >= self.max_entries
+            || self.retained_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            self.retained_bytes -= entry.kernel.len() * std::mem::size_of::<f64>();
+            evicted.push(entry.kernel);
+        }
+        self.retained_bytes += bytes;
+        let cached = Arc::clone(&kernel);
+        self.entries
+            .push_back(MinimumPhaseCacheEntry { key, kernel });
+        (cached, evicted)
+    }
+}
+
+static MINIMUM_PHASE_KERNEL_CACHE: OnceLock<Mutex<MinimumPhaseKernelCache>> = OnceLock::new();
+
+fn cached_minimum_phase_kernel(
+    key: MinimumPhaseCacheKey,
+    design: impl FnOnce() -> Result<Arc<[f64]>, BackendInitError>,
+) -> Result<Arc<[f64]>, BackendInitError> {
+    let cache = MINIMUM_PHASE_KERNEL_CACHE.get_or_init(|| {
+        Mutex::new(MinimumPhaseKernelCache::new(
+            MAX_MINIMUM_PHASE_CACHE_ENTRIES,
+            MAX_MINIMUM_PHASE_CACHE_BYTES,
+        ))
+    });
+    cache_minimum_phase_kernel(cache, key, design)
+}
+
+fn cache_minimum_phase_kernel(
+    cache: &Mutex<MinimumPhaseKernelCache>,
+    key: MinimumPhaseCacheKey,
+    design: impl FnOnce() -> Result<Arc<[f64]>, BackendInitError>,
+) -> Result<Arc<[f64]>, BackendInitError> {
+    if let Some(kernel) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+    {
+        return Ok(kernel);
+    }
+
+    let kernel = design()?;
+    let (kernel, evicted) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert_or_get(key, kernel);
+    drop(evicted);
+    Ok(kernel)
+}
+
+pub(super) fn minimum_phase_kernel(
+    from_rate: u32,
+    to_rate: u32,
+    quality: ResampleQuality,
+) -> Result<Arc<[f64]>, BackendInitError> {
+    let key = MinimumPhaseCacheKey::from_rates(from_rate, to_rate, quality);
+    cached_minimum_phase_kernel(key, || {
+        let divisor = gcd(from_rate, to_rate);
+        let up = (to_rate / divisor) as usize;
+        let down = (from_rate / divisor) as usize;
+        let prototype = design_linear_prototype(up, down, taps_per_phase(quality), quality);
+        let minimum = minimum_phase_prototype(&prototype, &mut FirFftPlans::new())?;
+        Ok(Arc::from(minimum))
+    })
+}
 
 #[cfg(test)]
 pub(super) struct PolyphaseResampler {
@@ -372,6 +513,142 @@ mod tests {
             .map(|(index, sample)| index as f64 * sample * sample)
             .sum::<f64>()
             / energy
+    }
+
+    #[test]
+    fn minimum_phase_cache_key_uses_reduced_ratio_and_quality() {
+        let standard_pair = MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::High);
+        let equivalent_pair =
+            MinimumPhaseCacheKey::from_rates(22_050, 24_000, ResampleQuality::High);
+        let different_ratio =
+            MinimumPhaseCacheKey::from_rates(32_000, 48_000, ResampleQuality::High);
+        let different_quality =
+            MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::Standard);
+
+        assert_eq!(standard_pair, equivalent_pair);
+        assert_ne!(standard_pair, different_ratio);
+        assert_ne!(standard_pair, different_quality);
+    }
+
+    #[test]
+    fn minimum_phase_cache_promotes_hits_and_evicts_the_least_recently_used_entry() {
+        let mut cache = MinimumPhaseKernelCache::new(2, 128);
+        let first_key = MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::High);
+        let second_key = MinimumPhaseCacheKey::from_rates(48_000, 96_000, ResampleQuality::High);
+        let third_key = MinimumPhaseCacheKey::from_rates(48_000, 96_000, ResampleQuality::Standard);
+
+        cache.insert_or_get(first_key, Arc::from([1.0, 2.0]));
+        cache.insert_or_get(second_key, Arc::from([3.0, 4.0]));
+        assert_eq!(cache.get(first_key).unwrap().as_ref(), &[1.0, 2.0]);
+        let (_, evicted) = cache.insert_or_get(third_key, Arc::from([5.0, 6.0]));
+
+        assert!(cache.get(first_key).is_some());
+        assert!(cache.get(second_key).is_none());
+        assert!(cache.get(third_key).is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.retained_bytes, 4 * std::mem::size_of::<f64>());
+        drop(evicted);
+    }
+
+    #[test]
+    fn minimum_phase_cache_enforces_its_byte_limit_and_bypasses_oversized_kernels() {
+        let mut cache = MinimumPhaseKernelCache::new(8, 32);
+        let first_key = MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::High);
+        let second_key = MinimumPhaseCacheKey::from_rates(48_000, 96_000, ResampleQuality::High);
+        let oversized_key = MinimumPhaseCacheKey::from_rates(48_000, 72_000, ResampleQuality::High);
+
+        cache.insert_or_get(first_key, Arc::from([1.0, 2.0, 3.0]));
+        let (_, evicted) = cache.insert_or_get(second_key, Arc::from([4.0, 5.0, 6.0]));
+        assert!(cache.get(first_key).is_none());
+        assert!(cache.get(second_key).is_some());
+        assert_eq!(cache.retained_bytes, 3 * std::mem::size_of::<f64>());
+
+        let oversized: Arc<[f64]> = Arc::from([0.0; 5]);
+        let (returned, _) = cache.insert_or_get(oversized_key, Arc::clone(&oversized));
+        assert!(Arc::ptr_eq(&returned, &oversized));
+        assert!(cache.get(oversized_key).is_none());
+        assert_eq!(cache.retained_bytes, 3 * std::mem::size_of::<f64>());
+        drop(evicted);
+
+        let mut exact_limit_cache = MinimumPhaseKernelCache::new(8, 32);
+        let exact_limit_key =
+            MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::UltraHigh);
+        let exact_limit_kernel: Arc<[f64]> = Arc::from([0.0; 4]);
+        let (cached, evicted) =
+            exact_limit_cache.insert_or_get(exact_limit_key, Arc::clone(&exact_limit_kernel));
+        assert!(evicted.is_empty());
+        assert!(Arc::ptr_eq(&cached, &exact_limit_kernel));
+        assert_eq!(
+            exact_limit_cache.retained_bytes,
+            4 * std::mem::size_of::<f64>()
+        );
+        drop(evicted);
+    }
+
+    #[test]
+    fn minimum_phase_cache_reuses_successes_and_does_not_retain_failures() {
+        let cache = Mutex::new(MinimumPhaseKernelCache::new(4, 8 * 1024));
+        let quality = ResampleQuality::High;
+        let key = MinimumPhaseCacheKey::from_rates(48_000, 96_000, quality);
+        let design_uncached = || {
+            let prototype = design_linear_prototype(2, 1, taps_per_phase(quality), quality);
+            minimum_phase_prototype(&prototype, &mut FirFftPlans::new()).map(Arc::<[f64]>::from)
+        };
+        let uncached = design_uncached().unwrap();
+
+        let first = cache_minimum_phase_kernel(&cache, key, design_uncached).unwrap();
+        let second = cache_minimum_phase_kernel(&cache, key, || {
+            Err(BackendInitError::EmptyMinimumPhaseFactor)
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first
+            .iter()
+            .zip(uncached.iter())
+            .all(|(cached, uncached)| cached.to_bits() == uncached.to_bits()));
+
+        let failed_key = MinimumPhaseCacheKey::from_rates(48_000, 72_000, ResampleQuality::High);
+        assert!(cache_minimum_phase_kernel(&cache, failed_key, || {
+            Err(BackendInitError::EmptyMinimumPhaseFactor)
+        })
+        .is_err());
+        let failed_insert = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(failed_key);
+        assert!(failed_insert.is_none());
+    }
+
+    #[test]
+    fn concurrent_cold_minimum_phase_cache_requests_converge_on_one_entry() {
+        let cache = Arc::new(Mutex::new(MinimumPhaseKernelCache::new(4, 128)));
+        let key = MinimumPhaseCacheKey::from_rates(44_100, 48_000, ResampleQuality::High);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let workers = (0..8)
+            .map(|worker| {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let kernel = [0.25, worker as f64, 0.25];
+                    cache_minimum_phase_kernel(&cache, key, || Ok(Arc::from(kernel))).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let kernels = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .unwrap();
+
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        assert!(kernels
+            .iter()
+            .all(|kernel| kernel.as_ref() == cached.as_ref()));
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! memory-bandwidth-bound. This engine evaluates the identical real-cepstrum
 //! kernel in the time domain instead: a planar per-channel history buffer is
 //! shifted with one `copy_within` per chunk, and every output frame is one
-//! contiguous `taps_per_phase` dot product (4 accumulators, coefficient slices
-//! shared across channels for the stereo kernel). The `up * taps_per_phase`
+//! contiguous `taps_per_phase` dot product (4 independent SIMD accumulators,
+//! coefficient slices shared across channels for the stereo kernel). The `up * taps_per_phase`
 //! coefficient bank fits cache, so per-frame cost is `taps_per_phase * up/down`
 //! multiply-adds rather than an `up`-sized spectrum stream.
 //!
@@ -21,19 +21,18 @@ use crate::config::{PhaseResponse, ResampleQuality};
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::{
-    __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+    __m256d, _mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+    __m256d, _mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd,
 };
 
 use super::polyphase_backend::{
-    design_linear_prototype, gcd, kernel_finish_extension_frames, minimum_phase_prototype,
-    normalize_kernel, phase_peak_latency_frames, polyphase_coefficients, taps_per_phase,
-    MAX_POLYPHASE_COEFFICIENTS, MAX_REDUCED_RATE,
+    gcd, kernel_finish_extension_frames, minimum_phase_kernel, normalize_kernel,
+    phase_peak_latency_frames, polyphase_coefficients, taps_per_phase, MAX_POLYPHASE_COEFFICIENTS,
+    MAX_REDUCED_RATE,
 };
-use crate::processor::fir_design::FirFftPlans;
 
 use super::{aligned_buffer::AlignedBuffer, BackendInitError, BackendProcessError};
 
@@ -57,10 +56,12 @@ pub(super) struct ContiguousPolyphaseResampler {
     latency_frames: usize,
     finish_extension_frames: usize,
     /// Selected during setup; the callback never performs feature detection.
+    dot_kernel: DotKernel,
     stereo_dot_kernel: StereoDotKernel,
 }
 
 type StereoDotKernel = fn(&[f64], &[f64], &[f64]) -> (f64, f64);
+type DotKernel = fn(&[f64], &[f64]) -> f64;
 
 /// Contiguous dot product with four independent accumulators.
 #[inline]
@@ -126,54 +127,131 @@ fn dot_contiguous_stereo_scalar(coefficients: &[f64], left: &[f64], right: &[f64
     )
 }
 
-fn select_stereo_dot_kernel() -> StereoDotKernel {
+fn select_dot_kernels() -> (DotKernel, StereoDotKernel) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        return dot_contiguous_stereo_avx2;
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return (dot_contiguous_avx2_fma, dot_contiguous_stereo_avx2_fma);
     }
-    dot_contiguous_stereo_scalar
+    (dot_contiguous, dot_contiguous_stereo_scalar)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn dot_contiguous_stereo_avx2(coefficients: &[f64], left: &[f64], right: &[f64]) -> (f64, f64) {
-    debug_assert_eq!(coefficients.len(), left.len());
-    debug_assert_eq!(coefficients.len(), right.len());
-    // SAFETY: this wrapper is selected only after setup-time AVX2 feature
-    // detection, and the three slices have identical validated lengths.
-    unsafe { dot_contiguous_stereo_avx2_inner(coefficients, left, right) }
+fn dot_contiguous_avx2_fma(coefficients: &[f64], history: &[f64]) -> f64 {
+    debug_assert_eq!(coefficients.len(), history.len());
+    // SAFETY: this wrapper is selected only after setup-time AVX2 and FMA
+    // detection, and the slices have identical validated lengths.
+    unsafe { dot_contiguous_avx2_fma_inner(coefficients, history) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_contiguous_stereo_avx2_inner(
-    coefficients: &[f64],
-    left: &[f64],
-    right: &[f64],
-) -> (f64, f64) {
-    let mut acc_left: __m256d = _mm256_setzero_pd();
-    let mut acc_right: __m256d = _mm256_setzero_pd();
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_contiguous_avx2_fma_inner(coefficients: &[f64], history: &[f64]) -> f64 {
+    debug_assert_eq!(coefficients.len(), history.len());
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut acc2 = _mm256_setzero_pd();
+    let mut acc3 = _mm256_setzero_pd();
     let vectorized_len = coefficients.len() & !3;
+    let four_accumulator_len = vectorized_len & !15;
     let mut index = 0;
-    while index < vectorized_len {
-        // SAFETY: `index..index + 4` stays inside all equal-length slices, and
-        // the unaligned AVX loads accept arbitrary f64 alignment.
+
+    while index < four_accumulator_len {
+        // SAFETY: the loop bound leaves sixteen valid values in both slices.
         unsafe {
-            let coefficient_values = _mm256_loadu_pd(coefficients.as_ptr().add(index));
-            let left_values = _mm256_loadu_pd(left.as_ptr().add(index));
-            let right_values = _mm256_loadu_pd(right.as_ptr().add(index));
-            acc_left = _mm256_add_pd(acc_left, _mm256_mul_pd(coefficient_values, left_values));
-            acc_right = _mm256_add_pd(acc_right, _mm256_mul_pd(coefficient_values, right_values));
+            let c0 = _mm256_loadu_pd(coefficients.as_ptr().add(index));
+            let c1 = _mm256_loadu_pd(coefficients.as_ptr().add(index + 4));
+            let c2 = _mm256_loadu_pd(coefficients.as_ptr().add(index + 8));
+            let c3 = _mm256_loadu_pd(coefficients.as_ptr().add(index + 12));
+            let h0 = _mm256_loadu_pd(history.as_ptr().add(index));
+            let h1 = _mm256_loadu_pd(history.as_ptr().add(index + 4));
+            let h2 = _mm256_loadu_pd(history.as_ptr().add(index + 8));
+            let h3 = _mm256_loadu_pd(history.as_ptr().add(index + 12));
+            acc0 = _mm256_fmadd_pd(c0, h0, acc0);
+            acc1 = _mm256_fmadd_pd(c1, h1, acc1);
+            acc2 = _mm256_fmadd_pd(c2, h2, acc2);
+            acc3 = _mm256_fmadd_pd(c3, h3, acc3);
+        }
+        index += 16;
+    }
+
+    while index < vectorized_len {
+        // SAFETY: `index..index + 4` stays inside both equal-length slices.
+        unsafe {
+            let c = _mm256_loadu_pd(coefficients.as_ptr().add(index));
+            let h = _mm256_loadu_pd(history.as_ptr().add(index));
+            acc0 = _mm256_fmadd_pd(c, h, acc0);
         }
         index += 4;
     }
 
-    let mut left_lanes = [0.0_f64; 4];
-    let mut right_lanes = [0.0_f64; 4];
-    // SAFETY: both lane arrays contain four writable f64 values.
-    unsafe {
-        _mm256_storeu_pd(left_lanes.as_mut_ptr(), acc_left);
-        _mm256_storeu_pd(right_lanes.as_mut_ptr(), acc_right);
+    // SAFETY: the caller selected this target-feature function after checking
+    // AVX2 and FMA support.
+    let sum = unsafe { reduce_four_avx2_accumulators(acc0, acc1, acc2, acc3) };
+    let mut tail = 0.0;
+    while index < coefficients.len() {
+        tail += coefficients[index] * history[index];
+        index += 1;
     }
+    sum + tail
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn dot_contiguous_stereo_avx2_fma(coefficients: &[f64], left: &[f64], right: &[f64]) -> (f64, f64) {
+    debug_assert_eq!(coefficients.len(), left.len());
+    debug_assert_eq!(coefficients.len(), right.len());
+    // SAFETY: this wrapper is selected only after setup-time AVX2 and FMA
+    // detection, and the three slices have identical validated lengths.
+    unsafe { dot_contiguous_stereo_avx2_fma_inner(coefficients, left, right) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_contiguous_stereo_avx2_fma_inner(
+    coefficients: &[f64],
+    left: &[f64],
+    right: &[f64],
+) -> (f64, f64) {
+    let mut left0 = _mm256_setzero_pd();
+    let mut left1 = _mm256_setzero_pd();
+    let mut right0 = _mm256_setzero_pd();
+    let mut right1 = _mm256_setzero_pd();
+    let vectorized_len = coefficients.len() & !3;
+    let two_accumulator_len = vectorized_len & !7;
+    let mut index = 0;
+    while index < two_accumulator_len {
+        // SAFETY: the loop bound leaves eight valid values in all slices.
+        unsafe {
+            let c0 = _mm256_loadu_pd(coefficients.as_ptr().add(index));
+            let c1 = _mm256_loadu_pd(coefficients.as_ptr().add(index + 4));
+            let l0 = _mm256_loadu_pd(left.as_ptr().add(index));
+            let l1 = _mm256_loadu_pd(left.as_ptr().add(index + 4));
+            let r0 = _mm256_loadu_pd(right.as_ptr().add(index));
+            let r1 = _mm256_loadu_pd(right.as_ptr().add(index + 4));
+            left0 = _mm256_fmadd_pd(c0, l0, left0);
+            left1 = _mm256_fmadd_pd(c1, l1, left1);
+            right0 = _mm256_fmadd_pd(c0, r0, right0);
+            right1 = _mm256_fmadd_pd(c1, r1, right1);
+        }
+        index += 8;
+    }
+
+    while index < vectorized_len {
+        // SAFETY: `index..index + 4` stays inside all equal-length slices.
+        unsafe {
+            let coefficient_values = _mm256_loadu_pd(coefficients.as_ptr().add(index));
+            let left_values = _mm256_loadu_pd(left.as_ptr().add(index));
+            let right_values = _mm256_loadu_pd(right.as_ptr().add(index));
+            left0 = _mm256_fmadd_pd(coefficient_values, left_values, left0);
+            right0 = _mm256_fmadd_pd(coefficient_values, right_values, right0);
+        }
+        index += 4;
+    }
+
+    // SAFETY: the caller selected this target-feature function after checking
+    // AVX2 and FMA support.
+    let left_sum = unsafe { reduce_two_avx2_accumulators(left0, left1) };
+    // SAFETY: same target-feature guarantee as for `left_sum`.
+    let right_sum = unsafe { reduce_two_avx2_accumulators(right0, right1) };
     let mut tail_left = 0.0_f64;
     let mut tail_right = 0.0_f64;
     while index < coefficients.len() {
@@ -181,10 +259,32 @@ unsafe fn dot_contiguous_stereo_avx2_inner(
         tail_right += coefficients[index] * right[index];
         index += 1;
     }
-    (
-        (left_lanes[0] + left_lanes[1]) + (left_lanes[2] + left_lanes[3]) + tail_left,
-        (right_lanes[0] + right_lanes[1]) + (right_lanes[2] + right_lanes[3]) + tail_right,
-    )
+    (left_sum + tail_left, right_sum + tail_right)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_four_avx2_accumulators(
+    acc0: __m256d,
+    acc1: __m256d,
+    acc2: __m256d,
+    acc3: __m256d,
+) -> f64 {
+    let sum = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    let mut lanes = [0.0_f64; 4];
+    // SAFETY: `lanes` contains four writable f64 slots.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), sum) };
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_two_avx2_accumulators(acc0: __m256d, acc1: __m256d) -> f64 {
+    let sum = _mm256_add_pd(acc0, acc1);
+    let mut lanes = [0.0_f64; 4];
+    // SAFETY: `lanes` contains four writable f64 slots.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), sum) };
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }
 
 impl ContiguousPolyphaseResampler {
@@ -237,14 +337,10 @@ impl ContiguousPolyphaseResampler {
             });
         }
 
-        let prototype = design_linear_prototype(up, down, taps_per_phase, quality);
-        // One cache shared by `minimum_phase_prototype` and the factorization it
-        // calls, so the common transform size is planned once instead of twice.
-        let mut plans = FirFftPlans::new();
-        let minimum = minimum_phase_prototype(&prototype, &mut plans)?;
+        let minimum = minimum_phase_kernel(from_rate, to_rate, quality)?;
         let mut kernel = match phase {
-            PhaseResponse::Minimum => minimum,
-            PhaseResponse::Maximum => minimum.into_iter().rev().collect(),
+            PhaseResponse::Minimum => minimum.to_vec(),
+            PhaseResponse::Maximum => minimum.iter().copied().rev().collect(),
             PhaseResponse::Linear => unreachable!("linear phase rejected above"),
         };
         normalize_kernel(&mut kernel);
@@ -282,6 +378,7 @@ impl ContiguousPolyphaseResampler {
                 .ok_or(BackendInitError::StorageOverflow {
                     buffer: "nonlinear history",
                 })?;
+        let (dot_kernel, stereo_dot_kernel) = select_dot_kernels();
         Ok(Self {
             channels,
             up,
@@ -296,7 +393,8 @@ impl ContiguousPolyphaseResampler {
             next_output: 0,
             latency_frames,
             finish_extension_frames,
-            stereo_dot_kernel: select_stereo_dot_kernel(),
+            dot_kernel,
+            stereo_dot_kernel,
         })
     }
 
@@ -412,7 +510,7 @@ impl ContiguousPolyphaseResampler {
             } else {
                 for channel in 0..self.channels {
                     let history = &self.history[channel * self.history_stride + start..][..taps];
-                    output[output_start + channel] = dot_contiguous(coefficients, history);
+                    output[output_start + channel] = (self.dot_kernel)(coefficients, history);
                 }
             }
             produced += 1;
@@ -544,10 +642,9 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_mono_matches_stereo_channels_exactly() {
-        // The stereo shared-load kernel and the generic 4-accumulator kernel
-        // use the same accumulation order, so a mono stream must be bit-equal
-        // to either stereo channel fed the same samples.
+    fn contiguous_mono_matches_stereo_channels_within_numerical_tolerance() {
+        // The mono and stereo FMA kernels group accumulators differently, so
+        // identical input channels may differ by a few rounding bits.
         let frames = 2 * CHUNK + 199;
         let mono_input: Vec<f64> = signal(frames, 1);
         let stereo_input: Vec<f64> = mono_input
@@ -590,10 +687,10 @@ mod tests {
         );
         assert_eq!(mono_out.len() * 2, stereo_out.len());
         for (index, sample) in mono_out.iter().enumerate() {
-            assert_eq!(
-                sample.to_bits(),
-                stereo_out[index * 2].to_bits(),
-                "mono/stereo kernel diverged at frame {index}"
+            let error = (sample - stereo_out[index * 2]).abs();
+            assert!(
+                error <= 1.0e-12,
+                "mono/stereo error {error:.3e} at frame {index}"
             );
         }
     }
@@ -724,16 +821,74 @@ mod tests {
 
     #[test]
     fn selected_stereo_dot_matches_scalar_for_vector_and_remainder_lengths() {
-        for len in [4, 13, 256, 513] {
-            let coefficients: Vec<f64> = (0..len)
-                .map(|index| (index as f64 * 0.037).sin() * 0.2)
-                .collect();
-            let left: Vec<f64> = (0..len).map(|index| index as f64 * 0.013 - 0.7).collect();
-            let right: Vec<f64> = (0..len).map(|index| index as f64 * -0.019 + 0.4).collect();
-            let expected = dot_contiguous_stereo_scalar(&coefficients, &left, &right);
-            let actual = select_stereo_dot_kernel()(&coefficients, &left, &right);
-            assert_eq!(expected.0.to_bits(), actual.0.to_bits(), "left len={len}");
-            assert_eq!(expected.1.to_bits(), actual.1.to_bits(), "right len={len}");
+        for len in [1, 4, 13, 16, 17, 256, 513] {
+            for offset in [0, 1] {
+                let mut coefficient_storage = AlignedBuffer::zeroed(len + offset).unwrap();
+                let mut left_storage = AlignedBuffer::zeroed(len + offset).unwrap();
+                let mut right_storage = AlignedBuffer::zeroed(len + offset).unwrap();
+                let coefficients = &mut coefficient_storage[offset..offset + len];
+                let left = &mut left_storage[offset..offset + len];
+                let right = &mut right_storage[offset..offset + len];
+                for index in 0..len {
+                    coefficients[index] = (index as f64 * 0.037).sin() * 0.2;
+                    left[index] = index as f64 * 0.013 - 0.7;
+                    right[index] = index as f64 * -0.019 + 0.4;
+                }
+                #[cfg(target_pointer_width = "64")]
+                {
+                    assert_eq!(coefficients.as_ptr() as usize % 32, offset * 8);
+                    assert_eq!(left.as_ptr() as usize % 32, offset * 8);
+                    assert_eq!(right.as_ptr() as usize % 32, offset * 8);
+                }
+
+                let expected = dot_contiguous_stereo_scalar(coefficients, left, right);
+                let (_, stereo_dot) = select_dot_kernels();
+                let actual = stereo_dot(coefficients, left, right);
+                let left_tolerance = 1.0e-12 * expected.0.abs().max(1.0);
+                let right_tolerance = 1.0e-12 * expected.1.abs().max(1.0);
+                assert!(
+                    (expected.0 - actual.0).abs() <= left_tolerance,
+                    "left len={len} offset={offset} expected={} actual={} tolerance={left_tolerance}",
+                    expected.0,
+                    actual.0
+                );
+                assert!(
+                    (expected.1 - actual.1).abs() <= right_tolerance,
+                    "right len={len} offset={offset} expected={} actual={} tolerance={right_tolerance}",
+                    expected.1,
+                    actual.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selected_single_channel_dot_matches_scalar_for_vector_and_remainder_lengths() {
+        for len in [1, 3, 4, 7, 13, 16, 17, 31, 32, 256, 513] {
+            for offset in [0, 1] {
+                let mut coefficient_storage = AlignedBuffer::zeroed(len + offset).unwrap();
+                let mut history_storage = AlignedBuffer::zeroed(len + offset).unwrap();
+                let coefficients = &mut coefficient_storage[offset..offset + len];
+                let history = &mut history_storage[offset..offset + len];
+                for index in 0..len {
+                    coefficients[index] = (index as f64 * 0.037).sin() * 0.2;
+                    history[index] = index as f64 * 0.013 - 0.7;
+                }
+                #[cfg(target_pointer_width = "64")]
+                {
+                    assert_eq!(coefficients.as_ptr() as usize % 32, offset * 8);
+                    assert_eq!(history.as_ptr() as usize % 32, offset * 8);
+                }
+
+                let expected = dot_contiguous(coefficients, history);
+                let (dot, _) = select_dot_kernels();
+                let actual = dot(coefficients, history);
+                let tolerance = 1.0e-12 * expected.abs().max(1.0);
+                assert!(
+                    (expected - actual).abs() <= tolerance,
+                    "len={len} offset={offset} expected={expected} actual={actual} tolerance={tolerance}"
+                );
+            }
         }
     }
 }

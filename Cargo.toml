@@ -119,6 +119,10 @@ name = "audio_resampler_matrix_perf"
 harness = false
 
 [[bench]]
+name = "audio_resampler_init_perf"
+harness = false
+
+[[bench]]
 name = "audio_resampler_comparison_perf"
 harness = false
 

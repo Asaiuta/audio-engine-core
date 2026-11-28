@@ -22,11 +22,9 @@ use std::sync::Arc;
 use crate::config::{PhaseResponse, ResampleQuality};
 
 use super::polyphase_backend::{
-    design_linear_prototype, gcd, kernel_finish_extension_frames, minimum_phase_prototype,
-    normalize_kernel, phase_peak_latency_frames, taps_per_phase, MAX_POLYPHASE_COEFFICIENTS,
-    MAX_REDUCED_RATE,
+    gcd, kernel_finish_extension_frames, minimum_phase_kernel, normalize_kernel,
+    phase_peak_latency_frames, taps_per_phase, MAX_POLYPHASE_COEFFICIENTS, MAX_REDUCED_RATE,
 };
-use crate::processor::fir_design::FirFftPlans;
 
 use super::{BackendInitError, BackendProcessError};
 
@@ -113,14 +111,10 @@ impl SpectralNonlinearResampler {
             });
         }
 
-        let prototype = design_linear_prototype(up, down, taps_per_phase, quality);
-        // One cache shared by `minimum_phase_prototype` and the factorization it
-        // calls, so the common transform size is planned once instead of twice.
-        let mut plans = FirFftPlans::new();
-        let minimum = minimum_phase_prototype(&prototype, &mut plans)?;
+        let minimum = minimum_phase_kernel(from_rate, to_rate, quality)?;
         let mut kernel = match phase {
-            PhaseResponse::Minimum => minimum,
-            PhaseResponse::Maximum => minimum.into_iter().rev().collect(),
+            PhaseResponse::Minimum => minimum.to_vec(),
+            PhaseResponse::Maximum => minimum.iter().copied().rev().collect(),
             PhaseResponse::Linear => unreachable!("linear phase rejected above"),
         };
         normalize_kernel(&mut kernel);

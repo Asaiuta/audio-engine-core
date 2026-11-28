@@ -17,9 +17,10 @@ pub mod support;
 
 use support::signals::resampler_test_buffer;
 use support::{
-    compare_case_medians, environment_json, generated_unix_ms, read_json, regression_gate_error,
-    summarize_trials, validate_performance_baseline, write_json, BenchEnvironment, BenchMode,
-    PerfArgs, PerformanceReportIdentity, RegressionComparison, TrialDistribution,
+    compare_case_medians, environment_json, generated_unix_ms, parse_pinned_probe_args,
+    pin_current_thread, read_json, regression_gate_error, summarize_trials,
+    validate_performance_baseline, write_json, BenchEnvironment, BenchMode, PerfArgs,
+    PerformanceReportIdentity, PinnedSchedulingState, RegressionComparison, TrialDistribution,
     REPORT_SCHEMA_VERSION,
 };
 
@@ -36,7 +37,7 @@ const WARMUP_BUFFERS: usize = 32;
 const OUTPUT_FRAMES_ABS_SLACK: usize = 2048;
 const VALIDATION_BUFFERS: usize = 4;
 const MATRIX_PROBE: &str = "audio_resampler_matrix_perf";
-const MATRIX_ALGORITHM_ID: &str = "matrix_process_checked_v5_owned_fft_sinc";
+const MATRIX_ALGORITHM_ID: &str = "matrix_process_checked_v6_contiguous_dot_avx2_fma";
 
 #[derive(Clone, Copy)]
 struct RatePair {
@@ -200,6 +201,10 @@ fn quick_matrix_specs() -> Vec<MatrixCaseSpec> {
         name: "surround51",
         channels: 6,
     };
+    let mono = ChannelTier {
+        name: "mono",
+        channels: 1,
+    };
     let r44_48 = RatePair {
         name: "music_44k1_to_48k",
         from_rate: 44_100,
@@ -291,6 +296,20 @@ fn quick_matrix_specs() -> Vec<MatrixCaseSpec> {
         MatrixCaseSpec {
             rate: r44_48,
             quality: high,
+            phase: minimum,
+            channels: mono,
+            frames: 512,
+        },
+        MatrixCaseSpec {
+            rate: r44_48,
+            quality: high,
+            phase: minimum,
+            channels: surround,
+            frames: 512,
+        },
+        MatrixCaseSpec {
+            rate: r44_48,
+            quality: high,
             phase: linear,
             channels: surround,
             frames: 512,
@@ -304,6 +323,47 @@ fn quick_matrix_specs() -> Vec<MatrixCaseSpec> {
             frames: 512,
         },
     ]
+}
+
+fn nonlinear_dot_focus_specs() -> Vec<MatrixCaseSpec> {
+    let rate = RatePair {
+        name: "music_44k1_to_48k",
+        from_rate: 44_100,
+        to_rate: 48_000,
+    };
+    let quality = QualityTier {
+        name: "high",
+        quality: ResampleQuality::High,
+    };
+    let phase = PhaseTier {
+        name: "minimum",
+        phase: PhaseResponse::Minimum,
+    };
+    let channels = [
+        ChannelTier {
+            name: "mono",
+            channels: 1,
+        },
+        ChannelTier {
+            name: "stereo",
+            channels: 2,
+        },
+        ChannelTier {
+            name: "surround51",
+            channels: 6,
+        },
+    ];
+
+    channels
+        .into_iter()
+        .map(|channels| MatrixCaseSpec {
+            rate,
+            quality,
+            phase,
+            channels,
+            frames: 512,
+        })
+        .collect()
 }
 
 fn expanded_matrix_specs(mode: BenchMode) -> Vec<MatrixCaseSpec> {
@@ -376,6 +436,24 @@ fn expanded_matrix_specs(mode: BenchMode) -> Vec<MatrixCaseSpec> {
         }
     }
 
+    // Exercise the contiguous nonlinear dot path at the production 44.1→48
+    // ratio for its scalar mono and AVX2 multichannel dispatches as well.
+    for channels in [FULL_CHANNELS[0], FULL_CHANNELS[2]] {
+        specs.push(MatrixCaseSpec {
+            rate: FULL_RATE_PAIRS[0],
+            quality: QualityTier {
+                name: "high",
+                quality: ResampleQuality::High,
+            },
+            phase: PhaseTier {
+                name: "minimum",
+                phase: PhaseResponse::Minimum,
+            },
+            channels,
+            frames: 512,
+        });
+    }
+
     specs
 }
 
@@ -388,6 +466,14 @@ struct MatrixConditions {
     iterations_per_trial: usize,
     trials: usize,
     case_count: usize,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    pin_core: Option<usize>,
+    #[serde(default)]
+    scheduling: Option<PinnedSchedulingState>,
+    #[serde(default)]
+    cpu_avx2_fma_available: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -462,14 +548,38 @@ struct TrialMeasurement {
 }
 
 fn main() -> Result<(), String> {
-    let args = PerfArgs::parse(std::env::args().skip(1).collect())?;
+    let mut argv = std::env::args().skip(1).collect::<Vec<_>>();
+    let nonlinear_dot_focus = if let Some(index) = argv
+        .iter()
+        .position(|argument| argument == "--focused-nonlinear-dot")
+    {
+        argv.remove(index);
+        true
+    } else {
+        false
+    };
+    let pinned = parse_pinned_probe_args(argv)?;
+    let args = PerfArgs::parse(pinned.remaining)?;
     if args.help {
         print_help();
         return Ok(());
     }
+    let scheduling = if pinned.enabled {
+        Some(pin_current_thread(pinned.core)?)
+    } else {
+        None
+    };
 
-    let (iterations, trials) = workload(args.mode);
-    let specs = expanded_matrix_specs(args.mode);
+    let (iterations, trials) = if nonlinear_dot_focus {
+        (2_000, 15)
+    } else {
+        workload(args.mode)
+    };
+    let specs = if nonlinear_dot_focus {
+        nonlinear_dot_focus_specs()
+    } else {
+        expanded_matrix_specs(args.mode)
+    };
     let environment = BenchEnvironment::capture();
     let mut cases = Vec::with_capacity(specs.len());
     for spec in &specs {
@@ -477,7 +587,11 @@ fn main() -> Result<(), String> {
     }
 
     let conditions = MatrixConditions {
-        coverage: "resampler_config_matrix_process_checked".to_string(),
+        coverage: if nonlinear_dot_focus {
+            "focused_nonlinear_dot_channels_process_checked".to_string()
+        } else {
+            "resampler_config_matrix_process_checked".to_string()
+        },
         excludes: [
             "decoder",
             "callback_dsp_chain",
@@ -494,6 +608,10 @@ fn main() -> Result<(), String> {
         iterations_per_trial: iterations,
         trials,
         case_count: cases.len(),
+        pinned: pinned.enabled,
+        pin_core: pinned.enabled.then_some(pinned.core),
+        scheduling,
+        cpu_avx2_fma_available: cpu_supports_avx2_fma(),
     };
 
     let mut report = MatrixReport {
@@ -542,15 +660,26 @@ fn workload(mode: BenchMode) -> (usize, usize) {
 
 fn print_help() {
     println!(
-        "Usage: cargo bench --bench audio_resampler_matrix_perf -- [--quick|--heavy] [--enforce] [--out <json>] [--baseline <json>] [--max-median-regression-pct <pct>]\n\
+        "Usage: cargo bench --bench audio_resampler_matrix_perf -- [--quick|--heavy] [--focused-nonlinear-dot] [--enforce] [--out <json>] [--baseline <json>] [--max-median-regression-pct <pct>] [--pinned] [--pin-core <core>]\n\
          \n\
          Configuration matrix for StreamingResampler::process_checked across rates,\n\
          quality, phase, and channel counts, plus construction (setup) cost.\n\
          Complements audio_resampler_streaming_perf; does not replace it.\n\
          Timing is report-only unless a compatible same-machine baseline is supplied.\n\
+         --focused-nonlinear-dot runs only 44.1→48 kHz High/Minimum mono, stereo, and six-channel cases with 15 trials of 2,000 buffers.\n\
          Build with default features for owned Rust, or select the same backend explicitly:\n\
            cargo bench --bench audio_resampler_matrix_perf --no-default-features --features rubato -- --quick"
     );
+}
+
+fn cpu_supports_avx2_fma() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        return std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 fn print_report(report: &MatrixReport) -> Result<(), String> {
@@ -567,9 +696,14 @@ fn print_report(report: &MatrixReport) -> Result<(), String> {
         environment_json(&report.environment)?
     );
     println!(
-        "audio_resampler_matrix_note excludes={} utilization_reference=source_buffer_duration coverage={}",
+        "audio_resampler_matrix_note excludes={} utilization_reference=source_buffer_duration coverage={} pinned={} pin_core={} cpu_avx2_fma_available={}",
         report.conditions.excludes.join(","),
-        report.conditions.coverage
+        report.conditions.coverage,
+        report.conditions.pinned,
+        report.conditions
+            .pin_core
+            .map_or_else(|| "n/a".to_string(), |core| core.to_string()),
+        report.conditions.cpu_avx2_fma_available
     );
     for case in &report.cases {
         println!(
