@@ -1,6 +1,6 @@
 # audio-engine-core
 
-当前工作区：`audio-engine-core 2.0.0`（尚未发布）负责通用音频基础设施；[`audio-automix`](crates/audio-automix/README.md) 负责离线音乐分析与位置建议。AutoMix 入口直接迁移到 `audio_automix::*`，不保留旧路径兼容层。
+当前工作区：`audio-engine-core 2.2.0` 负责通用音频基础设施；[`audio-automix`](crates/audio-automix/README.md) 负责离线音乐分析与位置建议。AutoMix 入口直接迁移到 `audio_automix::*`，不保留旧路径兼容层。
 
 [English](README.md) | **简体中文**
 
@@ -18,7 +18,7 @@
 
 > **生产来源:** `audio-engine-core` 从 Lyne 音频引擎中提取,作为其与应用无关的核心层。
 
-> **状态:** `2.0.0`（尚未发布）— 本次包含破坏性 API 迁移，详见 CHANGELOG 和 [AutoMix 迁移说明](crates/audio-automix/docs/migration.md)。要求 Rust 1.87+。
+> **当前版本:** `2.2.0` — 近期更新包括流式帧范围解码、工作线程时间伸缩与 DSP 性能优化。要求 Rust 1.87+。
 
 ---
 
@@ -90,7 +90,7 @@
        ▼
 ┌──────────────┐
 │   重采样     │
-│ SoX VHQ /    │
+│ SoXR VHQ /   │
 │ CoreSinc     │
 └──────┬───────┘
        │
@@ -189,7 +189,7 @@
 
 | 领域                  | 能力                                                                                                 |
 | --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **解码**            | 基于 Symphonia 0.6 的流式解码、类型化错误处理、按编解码器划分的无缝(gapless)所有权                          |
+| **解码**            | 基于 Symphonia 0.6 的流式解码、类型化错误、按编解码器划分的无缝(gapless)所有权与帧范围读取                          |
 | **重采样**        | CoreSinc(自有纯 Rust)与原生 SoX VHQ / SoXR 后端,统一在一个流式接口之后                                 |
 | **响度**          | EBU R128 综合响度、真实峰值测量、离线分析与实时归一化                                                        |
 | **EQ**                | 10 段 IIR 双二阶 EQ 与线性/最小相位 FIR EQ                                                                     |
@@ -202,6 +202,7 @@
 | **噪声**             | 噪声整形 / 抖动(dithering)支持                                                                          |
 | **实时控制**  | 基于代际的无锁原子参数快照                                                                      |
 | **流式**         | 环形缓冲与流水线原语                                                                        |
+| **时间伸缩** | 可选的工作线程变速与变调                                                                        |
 | **分析**          | 频谱分析与客观测量基准；AutoMix 由独立 `audio-automix` 包提供                                                                     |
 | **离线渲染** | 延迟补偿渲染与可配置的效果尾部策略                                                                        |
 
@@ -425,57 +426,13 @@ fn process_callback_block(
 
 ## 质量与验证
 
-下表保留历史组件探针的观测值。当前重采样比较与分析器边界见
-[十月比较报告](docs/resampler/comparison.md)；这些旧单项数值不是自有后端的新测量。
+质量验证覆盖响度一致性、真实峰值限制、重采样响应与混叠、EQ 响应、饱和失真、卷积正确性、处理器生命周期和分析数值。完整渲染输出链在记录的采样间应力场景中强制执行 −1.00 dBTP 上限。
 
-| 测量项                                                    |                 结果 |
-| -------------------------------------------------------------- | ----------------------: |
-| `LoudnessMeter` 综合响度与直接 `ebur128` 对比 |         **0.000000 LU** |
-| SoXR 重采样器 THD+N,44.1 → 48 kHz                            |           **−187.0 dB** |
-| 历史 Rubato UltraHigh THD+N                                  |           **−204.9 dB** |
-| 最差拟合混叠衰减,96 → 48 kHz                    |           **−290.2 dB** |
-| 真实峰值限制器上限                                      |          **−1.00 dBTP** |
-| 动态响度补偿,40 Hz / 3 kHz                 | **+8.41 dB / +2.83 dB** |
-| 基于代际的参数快照(`audio_lockfree_params_perf`) |            **~7 ns** |
+近期本地测量中，重采样单声道成本降低 28.6%，六声道降低 39.8%；4× Tube 饱和独立处理成本降低 16.8–32.9%；TruePeakDetector 相位处理约快 4.2–4.5 倍。SpectrumAnalyzer 从 29.14 降至每输入采样 23.89 ns。稳定状态的稀疏/平坦 EQ 和无活动频段的 DynamicLoudness 也减少了处理开销。
 
-真实峰值限制器上下文:**−1.00 dBTP** 是在 +0.10 dBTP 采样间应力信号上测得的;旧式采样峰值模式对该信号从不触发(+0.10 dBTP)。完整输出链真实峰值探针作为 CI 门禁强制执行:保留的快速运行测得最坏全链输出真实峰值为 **−1.000 dBTP**,超限点为零。
+在 65536 taps 立体声卷积场景中，64 帧回调的中位处理成本降低 17.7%，512 帧降低 37.5%。晚期分区每实例多保留约 766 KiB Rust 堆，64 帧场景测得的 p99 略有上升。另一组 512 帧回调链测量在无卷积时中位成本降低 22.0%，有卷积时降低 24.4%。
 
-这些数值是特定机器、配置与编译器构建下的基准证据。
-
-它们**不是普遍的性能或质量保证**。
-
-### 重采样器性能
-
-2026-10-10 当前资源批次使用 High/Linear、双声道与 512 帧调用块，
-每次固定核心试验至少 250 ms。下表为每个输入标量采样的耗时中位数，单位为纳秒：
-
-| 后端 | 44.1 → 48 kHz | 48 → 44.1 kHz |
-| --- | ---: | ---: |
-| CoreSinc(自有 Rust) | 6.615 | 6.151 |
-| Project SoXR High/Linear | 6.892 | 6.610 |
-
-两行来自同一台机器上的选定配置，滤波响应不同。完整的 11 引擎研究保留了
-明确归属的原始试验、频响/混叠/镜像/声道探针、单次调用尾延迟和完整排空检查。
-这些证据不代表跨引擎质量相同，也不构成普遍的最快后端结论。
-
-完整方法学、配置、原始测量与可复现命令见:
-
-* `docs/quality.md`
-* `docs/resampler/comparison.md`
-
-### 卷积性能
-
-每声道至少 65536 taps 的立体声脉冲响应，现在会在 1024 帧基础引擎之上采用
-一个有界调度的晚期分区。该配置下每个输入标量采样的耗时中位数:
-
-| 回调 | 改动前 | 改动后 |
-| --- | ---: | ---: |
-| 64 帧 | 164.533 | 135.357 |
-| 512 帧 | 84.936 | 53.068 |
-
-这是 CPU 与内存的取舍，而非全面改善:保留 Rust 堆每实例增加约 766 KiB，
-64 帧 p99 略有上升。其它声道数与更短的脉冲响应保留均匀分区。被否决的
-配置、调度规则与原始记录见 `docs/convolver-performance.md`。
+这些结果来自不同的特定机器测试，不应合并为累计加速比。测试范围、限制和复现命令见[质量与性能](docs/quality.md)、[重采样比较](docs/resampler/comparison.md)、[重采样资源](docs/resampler/resources.md)和[卷积性能](docs/convolver-performance.md)。
 
 ---
 
@@ -483,7 +440,7 @@ fn process_callback_block(
 
 ```toml
 [dependencies]
-audio-engine-core = "2" # 尚未发布；当前请使用本地 path 依赖
+audio-engine-core = "2" # 尚未发布到 crates.io；当前请使用本地 path 依赖
 ```
 
 最小的纯 Rust、纯 DSP 构建(无原生依赖):
@@ -511,9 +468,10 @@ audio-engine-core = {
 | `loudness-db` |    ✓    | 基于 SQLite 的响度元数据持久化 |
 | `rubato`      |    ✓    | CoreSinc 质量感知重采样        |
 | `soxr`        |         | 原生 SoXR / SoX VHQ 重采样            |
+| `stretch`     |         | 工作线程时间伸缩与变调  |
 | `raw-rubato`  |         | 基准比较使用的上游 Rubato 对照       |
 
-前三个运行时特性默认启用。`raw-rubato` 只启用基准对照，仍需选择运行时重采样后端。
+前三个运行时特性默认启用。`soxr` 和 `stretch` 是可选运行时特性。`raw-rubato` 只启用基准对照，仍需选择运行时重采样后端。
 默认重采样后端为 **CoreSinc**，即纯 Rust 实现，不需要原生重采样库或 vcpkg/pkg-config 探测，也不承担 LGPL-2.1 链接义务。
 
 ### `http`
@@ -542,6 +500,12 @@ audio-engine-core = {
 可选的 `raw-rubato` 特性仅为基准比较启用该包。
 
 当 `soxr` 与 `rubato` 同时启用时,SoXR 优先 —— 因此在默认特性集之上加上 `soxr` 即可切回原生后端。
+
+### `stretch`
+
+启用 `processor::stretch::StretchProcessor`，提供基于固定版本 `timestretch-core = 0.16.0` 的精确需求周期接口，用于工作线程上的变速与变调。支持单声道或立体声、44.1/48/96 kHz 采样率，速度与变调比范围为 `0.5..=2.0`。
+
+构造、比例变更、周期处理和销毁应在工作线程或控制线程执行。单个处理周期包含不可拆分的计算，可能超过音频回调周期，因此该处理器不实现 `StreamingProcessor`，也不是 `DspChain` 阶段。
 
 ---
 
@@ -678,7 +642,6 @@ cargo run --example equalizer_curve
 * [`docs/README.md`](docs/README.md) — 文档索引
 * `docs/quality.md` — 基准方法学与质量验证
 * `docs/convolver-performance.md` — 非均匀长 IR 卷积测量
-* `docs/audio-algorithm-research.md` — 候选算法变更的文献对照
 * `docs/resampler/` — CoreSinc/SoXR 对比、资源与替换报告
 * `docs/installation.md` — 各平台原生 SoXR 后端安装
 * `examples/` — 可运行示例

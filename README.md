@@ -16,7 +16,7 @@ The core deliberately does **not** own your UI, audio device, playback runtime, 
 
 > **Production origin:** `audio-engine-core` was extracted from the Lyne audio engine as its application-agnostic core layer.
 
-> **Checkout version:** `2.1.0` — see CHANGELOG for the breaking 2.1 equalizer migration and the AutoMix guide for the 2.0 package split. Requires Rust 1.87+.
+> **Checkout version:** `2.2.0` — see CHANGELOG for recent streaming, time-stretch, and DSP performance changes. Requires Rust 1.87+.
 
 ---
 
@@ -98,7 +98,7 @@ The project combines decoding, resampling, loudness processing, DSP, analysis, a
        ▼
 ┌──────────────┐
 │   Resample   │
-│ SoX VHQ /    │
+│ SoXR VHQ /   │
 │ CoreSinc     │
 └──────┬───────┘
        │
@@ -197,7 +197,7 @@ That makes it possible to reuse the same processing layer across different playe
 
 | Area                  | Capability                                                                                                 |
 | --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Decode**            | Streaming decode built on Symphonia 0.6, typed error handling, and per-codec gapless ownership             |
+| **Decode**            | Streaming decode built on Symphonia 0.6, typed errors, per-codec gapless ownership, and frame-range reads    |
 | **Resampling**        | CoreSinc (owned pure-Rust) and native SoX VHQ / SoXR behind one streaming contract                         |
 | **Loudness**          | EBU R128 integrated loudness, True Peak measurement, offline analysis, and realtime normalization          |
 | **EQ**                | 10-band IIR biquad EQ and linear-/minimum-phase FIR EQ                                                     |
@@ -210,7 +210,8 @@ That makes it possible to reuse the same processing layer across different playe
 | **Noise**             | Noise shaping / dithering support                                                                          |
 | **Realtime control**  | Generation-based lock-free atomic parameter snapshots                                                      |
 | **Streaming**         | Ring-buffer and pipeline primitives                                                                        |
-| **Analysis**          | Streaming spectrum, descriptors, Mel/MFCC, HPSS masks, pitch and loudness; AutoMix is in `audio-automix`                                     |
+| **Time stretch**      | Optional worker-side speed and pitch adjustment                                                           |
+| **Analysis**          | Streaming spectrum, descriptors, Mel/MFCC, HPSS masks, pitch and loudness; AutoMix is in `audio-automix`  |
 | **Offline rendering** | Latency-compensated rendering and configurable effect-tail policies                                        |
 
 ---
@@ -439,66 +440,29 @@ In the offline render chain the limiter runs in the output-rate domain, after an
 
 ## Quality & validation
 
-The table below retains historical component-probe observations. Current resampler
-comparisons and analyzer limits are documented in
-[the October comparison](docs/resampler/comparison.md); these older single-probe
-figures are not new measurements of the owned backend.
+Quality tests cover loudness parity, true-peak limiting, resampler response and
+alias behavior, EQ response, saturation alias energy, convolution correctness,
+processor lifecycle and analysis numerics. The full rendered-output chain
+enforces a −1.00 dBTP ceiling on the recorded intersample-stress workload.
 
-| Measurement                                                    |                  Result |
-| -------------------------------------------------------------- | ----------------------: |
-| `LoudnessMeter` integrated loudness parity vs direct `ebur128` |         **0.000000 LU** |
-| SoXR resampler THD+N, 44.1 → 48 kHz                            |           **−187.0 dB** |
-| Historical Rubato UltraHigh THD+N                              |           **−204.9 dB** |
-| Worst fitted alias attenuation, 96 → 48 kHz                    |           **−290.2 dB** |
-| True-peak limiter ceiling                                      |          **−1.00 dBTP** |
-| Dynamic loudness compensation at 40 Hz / 3 kHz                 | **+8.41 dB / +2.83 dB** |
-| Generation-based parameter snapshot (`audio_lockfree_params_perf`) |            **~7 ns** |
+Recent local measurements found 28.6% lower mono and 39.8% lower six-channel
+Resampler cost, a 16.8–32.9% reduction for isolated 4× Tube saturation, and
+roughly 4.2–4.5× faster TruePeakDetector phase processing. SpectrumAnalyzer
+processing fell from 29.14 to 23.89 ns/input sample. Settled sparse/flat EQ and
+inactive-band DynamicLoudness cases also improved.
 
-True-peak limiter context: **−1.00 dBTP** is measured on a +0.10 dBTP intersample-stress signal; the legacy sample-peak mode never engages on it (+0.10 dBTP). The full output-chain true-peak probe is enforced as a CI gate: the recorded quick run measures a worst full-chain output true peak of **−1.000 dBTP** with zero over-limit points.
+For 65,536-tap stereo convolution, the measured median cost fell 17.7% at
+64-frame blocks and 37.5% at 512-frame blocks. The late tier retains about
+766 KiB more Rust heap per instance, and its measured 64-frame p99 increased
+slightly. A separate callback-chain run measured 22.0% lower median cost
+without convolution and 24.4% with convolution at 512 frames.
 
-These values are benchmark evidence from specific machines, configurations, and compiler builds.
-
-They are **not universal performance or quality guarantees**.
-
-### Resampler performance
-
-The current 2026-10-10 resource run uses High/Linear, stereo and 512-frame
-caller blocks, with at least 250 ms per pinned trial. Median nanoseconds per
-input scalar sample:
-
-| Backend | 44.1 → 48 kHz | 48 → 44.1 kHz |
-| --- | ---: | ---: |
-| CoreSinc (owned Rust) | 6.615 | 6.151 |
-| Project SoXR High/Linear | 6.892 | 6.610 |
-
-These are machine-specific results from selected recipes with different
-filter responses. The full 11-engine study retains identified raw trials,
-frequency/alias/image/channel probes, per-call tails and complete drain checks.
-It does not establish equal quality across engines or a universal fastest backend.
-
-See:
-
-* `docs/quality.md`
-* `docs/resampler/comparison.md`
-
-for the full methodology, configurations, raw measurements, and reproducible commands.
-
-### Convolver performance
-
-Stereo impulse responses of at least 65536 taps per channel now take a
-scheduled late partition on top of the 1024-frame base engine. Median
-nanoseconds per input scalar sample for that configuration:
-
-| Callback | Before | After |
-| --- | ---: | ---: |
-| 64 frames | 164.533 | 135.357 |
-| 512 frames | 84.936 | 53.068 |
-
-This is a CPU/memory trade rather than a uniform win: retained Rust heap grows
-by about 766 KiB per instance and the 64-frame p99 rises slightly. Other
-channel counts and shorter impulse responses keep uniform partitions. See
-`docs/convolver-performance.md` for the rejected configurations, the scheduling
-rules and the raw records.
+These results come from separate host-specific runs and are not cumulative.
+See [quality and validation](docs/quality.md), the
+[Resampler comparison](docs/resampler/comparison.md),
+[Resampler resources](docs/resampler/resources.md) and
+[Convolver performance](docs/convolver-performance.md) for their scope,
+limitations and reproduction commands.
 
 ---
 
@@ -506,7 +470,7 @@ rules and the raw records.
 
 ```toml
 [dependencies]
-audio-engine-core = "2" # unreleased; use a local path until 2.0 is published
+audio-engine-core = "2" # not published to crates.io; use a local path for now
 ```
 
 For a minimal pure-Rust DSP-oriented build (no native dependency):
@@ -718,7 +682,7 @@ May not fit if you need a complete player, device-level play/pause scheduling, o
 
 ## Project status
 
-The manifest currently declares `2.1.0`. The public API is fully documented (`missing_docs` is denied at compile time), checked by committed surface snapshots and a SemVer gate in CI for detectable compatibility regressions. Requires Rust 1.87+ (Symphonia 0.6 itself requires 1.85; the higher crate MSRV reflects existing DSP code in this repository). Used in production as the audio foundation of the Lyne player. The versioning policy and documented 2.1.0 exception are described in `CONTRIBUTING.md`; migration details and notable changes are recorded in `CHANGELOG.md`.
+The manifest currently declares `2.2.0`. The public API is fully documented (`missing_docs` is denied at compile time), checked by committed surface snapshots and a SemVer gate in CI for detectable compatibility regressions. Requires Rust 1.87+ (Symphonia 0.6 itself requires 1.85; the higher crate MSRV reflects existing DSP code in this repository). Used in production as the audio foundation of the Lyne player. The versioning policy and documented 2.1.0 exception are described in `CONTRIBUTING.md`; migration details and notable changes are recorded in `CHANGELOG.md`.
 
 ---
 
@@ -727,8 +691,6 @@ The manifest currently declares `2.1.0`. The public API is fully documented (`mi
 * [`docs/README.md`](docs/README.md) — documentation index
 * `docs/quality.md` — benchmark methodology and quality validation
 * `docs/convolver-performance.md` — nonuniform long-IR convolution measurements
-* `docs/audio-algorithm-research.md` — literature cross-reference for candidate
-  algorithm changes (Chinese)
 * `docs/resampler/` — CoreSinc/SoXR comparison, resource and replacement reports
 * `docs/installation.md` — native SoXR backend setup per platform
 * `examples/` — runnable examples

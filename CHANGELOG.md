@@ -8,6 +8,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Since 1.0.0 the public API follows SemVer. The deliberate 2.1.0 exception and
 its required migration are recorded below.
 
+## [Unreleased]
+
+## [2.2.0] - 2026-11-28
+
+### Added
+
+- `StreamingDecoderBuilder::with_frame_range` decodes a validated half-open
+  source-frame range. `audio_automix::analyze_automix_with_frame_range` exposes
+  the same bounded-range workflow for AutoMix analysis.
+- The opt-in `stretch` feature adds
+  `processor::stretch::StretchProcessor` for worker-side speed and pitch
+  adjustment. Its exact-demand processing cycles can exceed an audio callback
+  period, so applications schedule it outside the callback.
+- `RingBuffer::try_new` and `RingBufferError` report invalid dimensions,
+  capacity overflow and storage reservation failures during construction.
+
+### Changed
+
+- CoreSinc caches reusable minimum-phase kernels and selects AVX2/FMA contiguous
+  polyphase dot kernels during construction. The cache-hit median for the
+  measured stereo 44.1→48 kHz case fell from 32.46 ms to 0.43–0.55 ms. Cold
+  construction remains approximately 29–39 ms. See
+  [resampler resources](docs/resampler/resources.md).
+- The 4× Tube decimator folds its symmetric FIR taps, reducing measured
+  processing cost by 16.8–32.9% across 64–512-frame blocks while all 50 quality
+  gates passed with the measured alias and wanted-fundamental results unchanged.
+  Settled IIR EQ and inactive DynamicLoudness paths skip work
+  without changing their scalar recurrence results. The 84-case processor
+  matrix measured 35.44% lower median cost for sparse EQ, 54.84% for flat EQ
+  and 73.73% for pre-gain-only DynamicLoudness. See
+  [quality and performance](docs/quality.md).
+- TruePeakDetector evaluates its three interpolation phases with SIMD over the
+  shared history window. Repeated component runs measured a 4.2–4.5× reduction
+  in processing cost with finite-input error within 2e-14.
+- Convolver processing shares FFT workspaces, uses AVX2/FMA spectral products,
+  adapts transform sizes for selected medium responses, and schedules a late
+  tier for long stereo impulse responses. Direct FIR processing now covers up to
+  eight taps. The [convolver report](docs/convolver-performance.md) records
+  throughput, retained memory and supported channel routing.
+- SpectrumAnalyzer reuses its multi-resolution windows and tiered FFT scratch.
+  A paired local run measured 29.14 to 23.89 ns per input sample.
+
+### Fixed
+
+- Interrupted HTTP downloads retry transient failures, and invalid audio-track
+  metadata is rejected before decoder setup.
+- Ring-buffer construction checks geometry and allocation size, and reads no
+  longer return stale samples after overflow. `RingBuffer::new` now requires
+  nonzero capacity and channel count; use `RingBuffer::try_new` to handle those
+  validation and storage errors. Realtime parameter readers are bound to their
+  publisher, and loudness cache identity detects subsecond file changes.
+- Saturation skips exact zero-residual work without changing output, and the
+  limiter uses wrapped ring indices in its hot path.
+
 ## [2.1.0] - 2026-11-09
 
 ### Changed
@@ -98,6 +152,10 @@ its required migration are recorded below.
 - README and the `lib.rs` example used `set_eq_band_gain_db`, which no longer
   exists on `PlaybackParameters`; both now call `set_iir_eq_band_gain_db` and
   label the example as the IIR path.
+- Bounded non-Range HTTP downloads through capped temporary-file storage and
+  reduced peak requested memory for offline parallel resampling. In the
+  measured 30-second stereo 48→44.1 kHz case, peak Rust bytes fell from 89.33 to
+  64.39 MiB while 90 deterministic cases retained byte-identical output.
 
 ## [2.0.0] - 2026-10-25
 
@@ -132,6 +190,13 @@ its required migration are recorded below.
   mask analyzer. All are analysis-worker APIs with preallocated state,
   chunk-invariant tests and no AutoMix schema integration or musical-accuracy
   claim.
+- Dynamic loudness tuning is configurable through
+  `DynamicLoudnessTuningSnapshot`, atomic parameter controls and validated
+  playback configuration. Its pre-gain, transition and compensation-reference
+  defaults remain unchanged.
+- `LoudnessMeter::frames_processed()` names its interleaved-frame counter, and
+  `PeakLimiterProcessor::is_stage_enabled()` exposes the adapter's published
+  enable state.
 
 ### Changed
 
@@ -149,6 +214,12 @@ its required migration are recorded below.
 - Core component benchmark schema 2 excludes AutoMix; its accuracy and cost
   harnesses now live in the AutoMix package. Historical component reports must
   not be compared across this schema/ownership change.
+- The default resampler is the project-owned CoreSinc pure-Rust backend behind
+  the historical `rubato` feature selector. Native SoXR remains available as an
+  opt-in backend; the default build requires no native resampler library.
+- `NoiseShaper::process_sample` returns `f64` directly. The channel index is a
+  caller invariant, while the buffer-oriented `process` method continues to
+  validate block geometry.
 
 - AutoMix analysis schema v4 reports tempo to 0.01 BPM with a constant beat
   grid and nullable `beat_grid_stability`. Log spectral flux, sub-frame
@@ -178,6 +249,15 @@ its required migration are recorded below.
   signature was added, removed or renamed, so the public API/SemVer gates still
   pass. Measurement scope, the rejected configurations and the CPU/memory
   trade-off are recorded in `docs/convolver-performance.md`.
+
+### Fixed
+
+- Stabilized equalizer bands at or above Nyquist, corrected stop-fade and drain
+  transitions, validated PeakLimiter threshold and release parameters, and
+  kept transistor saturation monotonic at its curve extremum.
+- Corrected metadata revision precedence, preserved retriable HTTP Range body
+  errors, and fixed raw-frame accounting for gapless seeks. An explicit package
+  allowlist keeps internal workflow files out of published archives.
 
 ### Removed
 
@@ -219,262 +299,6 @@ Deliberately **not** removed: the deprecated `SpectrumAnalyzer::new` /
 `analyze` pair stays until the two legacy-geometry benchmark cases in
 `audio_component_perf` are reworked, because stable benchmark `case_key`s
 pin baseline comparability.
-
-## [Unreleased]
-
-### Added
-- `LoudnessMeter::frames_processed()` is the canonical name for the meter's
-  counter, documented as counting interleaved **frames** (one frame = one
-  sample per channel), with a stereo regression proving 1024 scalar samples
-  report 512 frames.
-- `PeakLimiterProcessor::is_stage_enabled()` exposes the adapter's published
-  enable state under a correctly named predicate. The core `PeakLimiter` has
-  no bypass of its own (`is_enabled()` is always `true`), so stage
-  enable/disable state and transitions must be tracked on the adapter, never
-  inferred from the core method.
-
-### Deprecated
-- `LoudnessMeter::samples_processed()` is a source-compatible alias for
-  `frames_processed()`; despite the historical name it always measured
-  interleaved frames, never scalar samples. The public-API/SemVer gates move
-  to `--release-type minor` per the documented deprecation policy in
-  `.trellis/spec/backend/analysis-compatibility.md` (deprecation is a
-  minor-release change under `cargo-semver-checks`).
-
-### Changed
-- Semantic documentation corrections with no behavior change: AutoMix
-  `duration` now documents the placement timeline (container metadata, frame
-  fallback, or analyzed head span) and `analyze_window` documents that it
-  reports the configured cap rather than the realized head length;
-  `AutomixAnalysisOptions::max_analyze_time_sec` documents the per-window
-  source-audio duration cap; the IIR `Equalizer` is described as a 10-band
-  fixed-band graphic EQ instead of parametric; the dynamic-loudness biquad
-  comment names transposed direct form II; the dynamic-loudness smoother's
-  `samples_remaining` is documented as a smoothing-active flag rather than a
-  countdown; `FirPhaseMode` latency wording states the linear group delay and
-  the minimum-phase tail-fade approximation; the minimum-phase IR generator
-  describes the shared real-cepstrum factorization; and the loudness database
-  helper `chrono_timestamp` is renamed `unix_timestamp_secs` (private).
-
-### Changed
-- **The default resampler backend is now the pure-Rust `rubato` backend.**
-  `default = ["http", "loudness-db", "rubato"]` replaces
-  `default = ["http", "loudness-db", "soxr"]`. A default build therefore links no
-  native library, runs no vcpkg/pkg-config probe, and carries **no LGPL-2.1
-  relinking obligation** — a plain `cargo add audio-engine-core` now builds on a
-  machine with no libsoxr and no native toolchain setup.
-
-  `soxr` remains fully supported as an opt-in feature. Because the pre-existing
-  backend priority is unchanged (SoXR wins when both features are enabled),
-  adding `features = ["soxr"]` on top of the default set restores the previous
-  backend exactly. `StreamingResampler` preserves `Send`, `Sync`, `UnwindSafe`,
-  `RefUnwindSafe`, and `Freeze` under both selections. Rubato's internal
-  `Async<f64>` is isolated behind a zero-cost static exclusive-access wrapper;
-  state advancement still requires `&mut self` and takes no lock.
-
-### Fixed
-- Restored the stable auto-trait surface for `FirEq` and the Rubato-backed
-  `StreamingResampler` after private FFT/backend trait objects leaked narrower
-  bounds into the public API. The repair keeps FFT-plan reuse and Rubato output,
-  lifecycle, and realtime routing unchanged, uses no local unsafe impl, and is
-  pinned by compile-time trait assertions plus all three public API/SemVer
-  matrices.
-
-### Added
-- **Default-feature public API and SemVer coverage.** `tests/public_api.rs` gained
-  a third matrix (`DEFAULT_FEATURES`, snapshot `tests/public-api-default.txt`,
-  SemVer baseline `tests/semver-baseline/default/`), and CI now runs `cargo test`,
-  `cargo check`, and `cargo clippy` against the default feature set plus a
-  default-feature build/test on a runner with no libsoxr. Neither existing matrix
-  covered what a plain `cargo add` produces: `--all-features` enables `soxr`,
-  which wins the backend priority and hides the rubato backend's auto traits,
-  while the rubato matrix is `--no-default-features` and therefore omits `http`
-  and `loudness-db`. The surface most downstream builds actually see had no
-  snapshot and no SemVer gate.
-- **README rework**: restructured both READMEs around the three design goals
-  (realtime safety, audio quality, measurability) with dedicated sections for
-  architecture, realtime/lifecycle/parameter contracts, resampling, loudness,
-  and offline rendering — while retaining the full technical record
-  (decoding/format support, feature-flag details, and benchmark traceability
-  such as `audio_lockfree_params_perf` and the 2026-07-27 resampler evidence).
-- **Quality evidence rework**: `docs/quality.md` restructured into
-  `Audio Quality & Performance Evidence` with an explicit evidence model
-  (quality gates / realtime-safety gates / performance regression / report-only),
-  an evidence summary aligned with the README, separated quality / realtime /
-  performance sections, behavioral contracts, regression & baseline policy,
-  reproducibility, CI enforcement, scope & limitations, and exploratory
-  measurements. All existing measurements, gates, and baseline rules are
-  retained.
-- **Resampler study rework**: `docs/resampler/comparison.md` repositioned from
-  a benchmark report into a comparative Pareto study (`Resampler Comparison &
-  Pareto Analysis`) with an executive summary, engine-vs-recipe identity
-  principle, separated quality/performance/lifecycle comparisons, route
-  specialization analysis, SoXR-vs-Rubato decision chapter, engineering
-  evolution record, and historical appendix. Fixed seven stale evidence links
-  that had broken when the 2026-07 task directories were archived
-  (`.trellis/tasks/archive/2026-07/...`); all JSON artifacts and their
-  SHA-256 hashes were verified against the archived files.
-- **Simplified Chinese README**: full translation of the project documentation in
-  [README.zh-CN.md](README.zh-CN.md), with language-switch links from the
-  English README.
-
-## [1.1.0] - Unreleased
-
-### Added
-- **Dynamic-loudness curve tuning is configurable again.** The stage's three
-  curve-shaping values — the bass-boost headroom (`pre_gain_db`), the span from
-  compensation onset to full compensation (`transition_db`), and the listening
-  level below which compensation begins (`compensation_ref_db`) — had no path
-  through the parameter layer. `pre_gain_db` had no setter at all and was a
-  hardcoded −3 dB; the other two had setters on `DynamicLoudness` that the
-  callback adapter never called, because `DynamicLoudnessParamsSnapshot` does
-  not carry them. Downstream applications that expose these as user or
-  environment settings had no way to reach them.
-
-  They are now published through a dedicated snapshot on its own generation
-  counter, so tuning edits and listening-volume automation do not invalidate
-  each other:
-
-  - `DynamicLoudnessTuningSnapshot` (`#[non_exhaustive]`), plus
-    `AtomicDynamicLoudnessParams::{write_tuning, set_pre_gain_db,
-    set_transition_db, set_compensation_ref_db, read_tuning,
-    subscribe_realtime_tuning, load_realtime_tuning_if_changed_since,
-    load_tuning_with_generation}`.
-  - `DynamicLoudness::set_pre_gain_db`, alongside the existing
-    `set_transition_db` / `set_reference_volume_db`.
-  - `PlaybackDynamicLoudnessConfig::with_tuning` and the three matching public
-    fields, validated at build time.
-  - `PlaybackParameters::{set_dynamic_loudness_tuning, dynamic_loudness_tuning}`.
-  - Published ranges: `DYNAMIC_LOUDNESS_PRE_GAIN_DB_MIN`/`_MAX` (−6..0),
-    `DYNAMIC_LOUDNESS_TRANSITION_DB_MIN`/`_MAX` (10..40), and
-    `DYNAMIC_LOUDNESS_COMPENSATION_REF_DB_MIN`/`_MAX` (−30..0), re-exported from
-    the facade like the other control ranges.
-
-  **Naming.** The new `compensation_ref_db` is deliberately *not* called
-  `ref_volume_db`. The existing `DynamicLoudnessParamsSnapshot::ref_volume_db`
-  means the current listening volume expressed in dB, from which the linear
-  `volume` is derived; the new value is the threshold *below which*
-  compensation starts. The two were previously conflated under one name, which
-  is part of why the second one was never wired up.
-
-  Defaults are unchanged (−3 dB / 25 dB / −15 dB) and are now sourced from a
-  single place shared by the DSP core and the parameter layer, so a caller that
-  never touches the new API gets bit-identical output. This is an additive
-  change: `cargo semver-checks` passes 223/223 for both feature matrices even
-  under `--release-type patch`.
-
-## [1.0.2] - Unreleased
-
-### Changed
-- **BREAKING (see SemVer note below): `NoiseShaper::process_sample` now returns
-  `f64` instead of `Result<f64, ProcessError>`.** The method's only error arm
-  was an out-of-range channel index — a caller programming error rather than a
-  recoverable runtime condition. It was also inconsistent with the rest of the
-  method's own contract: a non-finite *sample* is absorbed silently (output
-  zero, that channel's error history cleared) rather than reported, and every
-  sibling method (`reset`, `set_bits`, `set_curve`, `set_enabled`) is already
-  infallible. The channel bound is now a documented caller invariant checked by
-  `debug_assert!`; in release builds an out-of-range channel is bypassed to a
-  pass-through exactly as before, so no panic or out-of-bounds access is
-  introduced. The buffer-oriented `NoiseShaper::process` is unchanged and still
-  validates block geometry once per call — it remains the recommended API.
-
-  Migration: drop the `?` / `.expect()` / `match` at the call site.
-
-  ```rust
-  // before
-  let out = shaper.process_sample(x, ch)?;
-  // after
-  let out = shaper.process_sample(x, ch);
-  ```
-
-  **SemVer note.** This is a source-breaking change shipped under a patch
-  version, which departs from the stability statement at the top of this file.
-  It was a deliberate, reviewed decision:
-  - `cargo-semver-checks` does **not** flag it. Its return-type lints only cover
-    value → `()` (`function_now_returns_unit`,
-    `inherent_method_now_returns_unit`) and `()` → value
-    (`exported_function_return_value_added`); there is no lint for a general
-    return-type change, so `Result<f64, _>` → `f64` passes all 223 checks. The
-    green gate reflects a tooling blind spot, not compatibility.
-  - Measured blast radius is effectively nil: 1.0.1 was never published, the
-    only published version (1.0.0) has 35 total downloads, and the sole known
-    consumer does not call this method. In-tree, the only callers were three
-    benchmark lines that immediately discarded the `Result` via `.expect()`.
-
-## [1.0.1] - Unreleased
-
-Defect-fix release for the findings of the 2026-08-11 full-code review. No
-public API surface changes.
-
-### Fixed
-- **Equalizer stability below 32 kHz**: a band whose center frequency sits at
-  or above Nyquist (the 16 kHz band on 22.05/24 kHz material, and lower bands
-  at even lower rates) designed a biquad with poles outside the unit circle
-  and diverged to non-finite output within milliseconds once given gain. Such
-  bands are now stable identity stages at every gain and re-arm when a later
-  sample-rate change brings them back below Nyquist.
-- **Playback lifecycle: stop-fade during a drain**: requesting
-  `request_stop_with_fade` while the pipeline was already `Draining` flipped
-  the state back to `FadingOut`, whose `chain.process` call fails with
-  `AlreadyFinished` once a drain has begun — wedging the callback in an error
-  loop until reset. The request now keeps draining and applies the fade ramp
-  to the remaining tail.
-- **Playback lifecycle: audible history flush after a completed stop fade**:
-  the stop ramp is applied after the chain, so the drain that follows used to
-  flush the chain's internal history (limiter lookahead, convolution tail) at
-  full level after the output had already reached silence. A drain reached
-  through a stop fade now stays at the faded level (silence once the ramp
-  completed); a directly requested drain still plays the tail at unity.
-  Consequently `request_stop_with_fade(0)` now cuts to silence at the next
-  block boundary instead of behaving like `request_drain`.
-- **Playback lifecycle: repeated stop fades**: a second
-  `request_stop_with_fade` during an active fade restarted the ramp from
-  unity, audibly jumping the level back up. A new ramp now starts from the
-  gain currently in effect.
-- **PeakLimiter construction**: the public constructors accepted a non-finite
-  threshold (which silently disables limiting) and a non-finite or negative
-  release time (whose `exp(-1/x) > 1` coefficient makes released gain diverge
-  without bound). Both are now rejected with
-  `ProcessError::InvalidParameter`, and the internal release-coefficient
-  computation shares `set_release_ms`'s one-sample floor.
-- **Transistor saturation fold-back**: the cubic soft clip ran past its
-  extremum (to |x| = 1.5, plateauing at the folded-back 0.375 instead of the
-  peak 2/3), so louder input came out quieter across a 4.9 dB fold-back
-  region with non-harmonic artifacts. The input is now clamped at the curve's
-  extremum, keeping the transfer monotonic and C1.
-- **Metadata revision shadowing**: only the oldest metadata revision was
-  merged, so on the very common dual-tagged MP3 the 30-byte ID3v1 fields
-  shadowed the complete ID3v2 title, artist, cover art, and ReplayGain.
-  Revisions now merge newest-first (older revisions still fill missing
-  fields), and a track `Artist` now wins over `AlbumArtist` regardless of tag
-  order instead of keep-first racing into the same field.
-- **HTTP Range body error classification**: a transport failure while the
-  Range body streamed was relabelled as the non-retriable
-  `InvalidRangeResponse`, defeating the retry policy at the most common
-  failure point and wrongly admitting the bounded full-download fallback for
-  transient faults. Body I/O errors now keep their structured identity
-  (timeout/reset stay retriable); a clean short body is still an invalid
-  Range response.
-- **Post-seek gapless accounting**: for track-fallback codecs the seek path
-  stored the landed position in presentation frames while the delay/padding
-  cursor runs in raw stream frames, so on priming-declaring containers (CAF)
-  every post-seek position was `delay` frames small and end padding leaked
-  into the output. Seek positions are now converted to raw frames (signed,
-  handling landings inside the delay region exactly).
-- **Published package hygiene**: `cargo package` shipped 777 files including
-  the repository's internal workflow directory. An explicit `include`
-  whitelist now ships only the crate sources, benches, examples, docs, and
-  license/notice files (106 files).
-
-### Changed
-- README/docs corrections: the limiter caveat now matches the code (the
-  offline-chain limiter runs in the output-rate domain after resampling, and
-  the full output-chain true-peak probe is an enforced gate, not
-  report-only); removed a stale pre-1.0 "not stable yet" sentence; documented
-  that the gapless fallback cannot trim M4A/AAC today because Symphonia 0.6's
-  MP4 demuxer surfaces no priming metadata; corrected the `Equalizer::reset`
-  and `AutomixAnalysisMode::Full` rustdoc to describe actual behavior.
 
 ## [1.0.0] - 2026-08-11
 
@@ -972,7 +796,8 @@ public API surface changes.
   - Lock-free DSP parameter snapshots and realtime processor adapters.
   - A streaming pipeline/ring-buffer primitive.
 
-[Unreleased]: https://github.com/Asaiuta/audio-engine-core/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/Asaiuta/audio-engine-core/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/Asaiuta/audio-engine-core/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Asaiuta/audio-engine-core/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Asaiuta/audio-engine-core/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/Asaiuta/audio-engine-core/compare/v0.1.0...v1.0.0
