@@ -15,8 +15,10 @@ its required migration are recorded below.
 ### Added
 
 - `StreamingDecoderBuilder::with_frame_range` decodes a validated half-open
-  source-frame range. `audio_automix::analyze_automix_with_frame_range` exposes
-  the same bounded-range workflow for AutoMix analysis.
+  source-frame range, enabling bounded segment reads for application-managed
+  playback features such as A/B loops.
+  `audio_automix::analyze_automix_with_frame_range` exposes the same workflow
+  for AutoMix analysis.
 - The opt-in `stretch` feature adds
   `processor::stretch::StretchProcessor` for worker-side speed and pitch
   adjustment. Its exact-demand processing cycles can exceed an audio callback

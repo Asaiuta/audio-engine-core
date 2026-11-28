@@ -63,7 +63,7 @@ impl<'a> AudioBlockRef<'a> {
         Ok(Self {
             samples,
             channels,
-            frames: samples.len() / channels.get(),
+            frames: samples.len() / channels,
         })
     }
 
@@ -113,7 +113,7 @@ impl<'a> AudioBlockMut<'a> {
         }
 
         Ok(Self {
-            frames: samples.len() / channels.get(),
+            frames: samples.len() / channels,
             samples,
             channels,
         })
